@@ -1116,26 +1116,26 @@ class QueueStore:
                 ):
                     # The delayed user's row is now in the future; immediately try another user.
                     continue
+                now = time.time()
+                if table == "bot_outbox" and self.reply_interval_seconds:
+                    eligible = await self._reply_gate(conn, row["peer_id"])
+                    if eligible > now:
+                        await conn.execute(
+                            r"""
+                            UPDATE bot_outbox
+                            SET
+                              status = 'pending',
+                              owner = NULL,
+                              lease_until = NULL,
+                              next_at = %s
+                            WHERE
+                              id = %s
+                            """,
+                            (eligible, row["id"]),
+                        )
+                        continue
+                    await self._reserve_reply(conn, row["peer_id"], now)
                 break
-            now = time.time()
-            if table == "bot_outbox" and self.reply_interval_seconds:
-                eligible = await self._reply_gate(conn, row["peer_id"])
-                if eligible > now:
-                    await conn.execute(
-                        r"""
-                        UPDATE bot_outbox
-                        SET
-                          status = 'pending',
-                          owner = NULL,
-                          lease_until = NULL,
-                          next_at = %s
-                        WHERE
-                          id = %s
-                        """,
-                        (eligible, row["id"]),
-                    )
-                    return None
-                await self._reserve_reply(conn, row["peer_id"], now)
             await conn.execute(
                 rf"""
                 UPDATE {table}
