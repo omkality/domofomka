@@ -8,15 +8,15 @@ from time import monotonic
 from src.infrastructure.telemetry import span
 
 NEGATIVE_CACHE_LIMIT = 4096
+REFRESH_INTERVAL_SECONDS = 20
 
 
 @dataclass(slots=True)
 class NegativeMembership:
-    """Результат недавней отрицательной проверки и разрешение обновления."""
+    """Результат недавней отрицательной проверки."""
 
     until: float
     repeated: bool
-    refreshed: bool = False
 
 
 class MembershipCache:
@@ -26,15 +26,23 @@ class MembershipCache:
         """Ограничить время подавления повторных проверок подписки."""
         self.negative_ttl = negative_ttl
         self.negative: OrderedDict[int, NegativeMembership] = OrderedDict()
+        self.refresh_until: OrderedDict[int, float] = OrderedDict()
 
     async def check(self, peer: int, fetch: Callable[[], Awaitable[bool]], *, refresh: bool = False) -> bool | None:
         """Вернуть свежий ответ VK или None, если повторный отказ уже известен."""
-        cached = self.negative.get(peer)
-        if cached and cached.repeated and cached.until > monotonic():
-            if not refresh or cached.refreshed:
-                with span("vk.membership_negative_cache"):
+        now = monotonic()
+        if refresh:
+            if self.refresh_until.get(peer, 0) > now:
+                with span("vk.membership_refresh_limited"):
                     return None
-            cached.refreshed = True
+            self.refresh_until[peer] = now + REFRESH_INTERVAL_SECONDS
+            self.refresh_until.move_to_end(peer)
+            if len(self.refresh_until) > NEGATIVE_CACHE_LIMIT:
+                self.refresh_until.popitem(last=False)
+        cached = self.negative.get(peer)
+        if not refresh and cached and cached.repeated and cached.until > now:
+            with span("vk.membership_negative_cache"):
+                return None
         result = await fetch()
         if result:
             self.invalidate(peer)

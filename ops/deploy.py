@@ -59,7 +59,8 @@ WITH recent AS MATERIALIZED (
     SELECT s.request_id, s.stage, s.started_at, s.duration_ms, s.status
     FROM recent r JOIN request_spans s ON s.request_id = r.id
     WHERE s.stage IN ('api.lookup', 'inbox.process', 'outbox.deliver',
-                      'vk.rate_limit_wait', 'network.retry_wait', 'vk.membership_batch', 'vk.membership_negative_cache')
+                      'vk.rate_limit_wait', 'network.retry_wait', 'vk.membership_batch',
+                      'vk.membership_negative_cache', 'vk.membership_refresh_limited')
 ), delays AS (
     SELECT 'vk_event_to_inbox' AS stage, extract(epoch FROM received_at - occurred_at) * 1000 AS ms
     FROM recent WHERE occurred_at IS NOT NULL
