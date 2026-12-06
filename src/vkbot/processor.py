@@ -173,7 +173,7 @@ class Processor:
                     "params": dict(
                         base, message="Пожалуйста, подпишитесь на группу", keyboard=get_subscription_keyboard()
                     ),
-                    "hint": True,
+                    "hint": True if refresh else "subscription_prompt",
                 }
             )
         elif refresh:

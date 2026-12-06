@@ -30,13 +30,13 @@ model {
   domofomka = system 'domofomka' {
     bot = container 'Бот VK' {
       description 'Один активный сборщик событий на сообщество. Обработчики и доставка отделены постоянной очередью.'
-      collector = component 'Сбор событий' { description 'runtime.py: Long Poll; события и квитанции сохраняются порциями. Курсор ts записывается с последней порцией.' }
+      collector = component 'Сбор событий' { description 'runtime.py: отдельный бюджет опроса Long Poll; события и квитанции сохраняются порциями. Курсор ts записывается с последней порцией.' }
       history = component 'Сверка истории' { description 'recovery.py: постраничная идемпотентная запись с отдельной паузой между вызовами VK. История диалогов из списка подавления пропускается.' }
       planner = component 'Планирование ответа' { description 'processor.py: проверка подписки с коротким кешем повторных отказов, запрос к HTTP API и подготовка эффектов.' }
       presentation = component 'Текст и клавиатуры' { description 'presentation.py и keyboard.py: чистые функции; лимит кнопок, отмена, возврат к адресам.' }
       sender = component 'Доставка' { description 'Асинхронный processor.py deliver: постоянный random_id для send; повтор того же edit; async-транзакция завершения после подтверждения. Лимит соединений QueueStore задаёт QUEUE_DB_MAX_CONCURRENT.' }
       transport = component 'Транспорт VK' { description 'http.py: sync SDK vk-api / requests в потоках, общий RateGate, ограниченные сетевые повторы и маршрутизация. Код 6 передаётся планировщику для общей паузы и отложенной попытки. Отмена worker ждёт завершения начатого запроса SDK.' }
-      policy = component 'Лимиты пользователя' { description 'queue.py: ограничения входящих и исходящих задач по peer_id; объединение лишних ожидающих запросов.' }
+      policy = component 'Лимиты пользователя' { description 'queue.py: короткий и длинный бюджеты по peer_id, объединение лишних запросов и пауза между повторными приглашениями подписаться.' }
     }
     api = container 'HTTP-сервис кодов' {
       description 'main.py собирает Litestar / Granian; api/routes/v1 и v2 связывают HTTP с отдельными services/v1 и v2.'

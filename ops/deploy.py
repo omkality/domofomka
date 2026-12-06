@@ -89,7 +89,9 @@ FROM delays WHERE ms IS NOT NULL GROUP BY stage ORDER BY stage;
 
 \echo Search demand and concentration
 WITH recent AS MATERIALIZED (
-    SELECT id, user_key, received_at, outcome ->> 'decision' AS decision
+    SELECT id, user_key, received_at, outcome ->> 'decision' AS decision,
+           outcome ->> 'hint_suppressed' AS hint_suppressed,
+           outcome ->> 'message_sustained_delayed' AS sustained_delayed
     FROM request_log
     WHERE group_id = :group_id AND updated_at >= now() - make_interval(secs => :window_seconds)
       AND received_at >= now() - make_interval(secs => :window_seconds)
@@ -97,7 +99,7 @@ WITH recent AS MATERIALIZED (
     ORDER BY updated_at DESC
     LIMIT 2000
 ), activity AS MATERIALIZED (
-    SELECT r.id, r.user_key, r.decision,
+    SELECT r.id, r.user_key, r.decision, r.hint_suppressed, r.sustained_delayed,
            count(*) FILTER (WHERE s.stage = 'api.lookup') AS lookup_calls,
            count(sr.span_id) AS search_runs,
            extract(epoch FROM (
@@ -106,7 +108,7 @@ WITH recent AS MATERIALIZED (
            )) * 1000 AS inbox_wait_ms
     FROM recent r LEFT JOIN request_spans s ON s.request_id = r.id
     LEFT JOIN search_runs sr ON sr.span_id = s.id
-    GROUP BY r.id, r.user_key, r.decision, r.received_at
+    GROUP BY r.id, r.user_key, r.decision, r.hint_suppressed, r.sustained_delayed, r.received_at
 ), peers AS (
     SELECT user_key, count(*) FILTER (WHERE lookup_calls > 0) AS searched_jobs
     FROM activity GROUP BY user_key
@@ -122,7 +124,11 @@ UNION ALL SELECT 'max_lookup_jobs_per_peer', max(searched_jobs) FROM peers
 UNION ALL SELECT 'p95_inbox_wait_ms_for_lookup',
     round(percentile_cont(0.95) WITHIN GROUP (ORDER BY greatest(0, inbox_wait_ms)))
     FROM activity WHERE lookup_calls > 0 AND inbox_wait_ms IS NOT NULL
-UNION ALL SELECT 'jobs_asked_to_subscribe', count(*) FROM activity WHERE decision = 'subscription_required'
+UNION ALL SELECT 'jobs_asked_to_subscribe', count(*) FROM activity
+    WHERE decision = 'subscription_required' AND hint_suppressed IS DISTINCT FROM 'true'
+UNION ALL SELECT 'subscription_prompts_suppressed', count(*) FROM activity
+    WHERE decision = 'subscription_required' AND hint_suppressed = 'true'
+UNION ALL SELECT 'jobs_delayed_by_sustained_rate', count(*) FROM activity WHERE sustained_delayed = 'true'
 UNION ALL SELECT 'jobs_skipped_by_subscription_guard', count(*) FROM activity
     WHERE decision = 'subscription_recently_rejected';
 
@@ -138,9 +144,15 @@ SELECT CASE WHEN n.operation IN ('groups.isMember', 'messages.send', 'messages.e
        CASE WHEN n.route IN ('direct', 'ru_proxy') THEN n.route ELSE 'other' END AS route,
        count(*) AS attempts, count(*) FILTER (WHERE s.status = 'error') AS errors,
        count(*) FILTER (WHERE n.http_status = 429 OR n.provider_error_code IN ('6','9','29')) AS rate_limits,
-       round(percentile_cont(0.95) WITHIN GROUP (ORDER BY s.duration_ms)) AS p95_ms
+       round(percentile_cont(0.95) WITHIN GROUP (ORDER BY s.duration_ms)) AS p95_ms,
+       round(percentile_cont(0.95) WITHIN GROUP (ORDER BY greatest(0, s.duration_ms - gate.ms))
+             FILTER (WHERE gate.ms IS NOT NULL)) AS p95_after_gate_ms
 FROM recent r JOIN request_spans s ON s.request_id = r.id
 JOIN network_attempts n ON n.span_id = s.id
+LEFT JOIN LATERAL (
+    SELECT sum(w.duration_ms) AS ms FROM request_spans w
+    WHERE w.request_id = s.request_id AND w.parent_span_id = s.id AND w.stage = 'vk.rate_limit_wait'
+) gate ON true
 WHERE n.target = 'vk' AND s.started_at >= now() - make_interval(secs => :window_seconds)
 GROUP BY 1, 2 ORDER BY 1, 2;
 """
