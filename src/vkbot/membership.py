@@ -27,13 +27,13 @@ class MembershipCache:
         self.negative_ttl = negative_ttl
         self.negative: OrderedDict[int, NegativeMembership] = OrderedDict()
 
-    async def check(self, peer: int, fetch: Callable[[], Awaitable[bool]], *, refresh: bool = False) -> bool:
-        """Проверить подписку, пропуская лишний запрос после повторного отказа."""
+    async def check(self, peer: int, fetch: Callable[[], Awaitable[bool]], *, refresh: bool = False) -> bool | None:
+        """Вернуть свежий ответ VK или None, если повторный отказ уже известен."""
         cached = self.negative.get(peer)
         if cached and cached.repeated and cached.until > monotonic():
             if not refresh or cached.refreshed:
                 with span("vk.membership_negative_cache"):
-                    return False
+                    return None
             cached.refreshed = True
         result = await fetch()
         if result:

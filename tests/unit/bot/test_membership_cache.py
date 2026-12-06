@@ -14,10 +14,10 @@ async def test_negative_cache_starts_on_repeat_and_allows_one_explicit_refresh(m
     membership = MembershipCache(negative_ttl=20)
     assert await membership.check(11, vk) is False
     assert await membership.check(11, vk) is False
-    assert await membership.check(11, vk) is False
+    assert await membership.check(11, vk) is None
     assert vk.await_count == 2
     assert await membership.check(11, vk, refresh=True) is False
-    assert await membership.check(11, vk, refresh=True) is False
+    assert await membership.check(11, vk, refresh=True) is None
     assert vk.await_count == 3
     clock.return_value = 120
     assert await membership.check(11, vk) is True

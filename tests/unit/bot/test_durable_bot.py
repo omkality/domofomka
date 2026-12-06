@@ -629,6 +629,16 @@ async def test_explicit_subscription_check_does_not_send_an_address_lookup(proce
 
 
 @pytest.mark.asyncio
+async def test_cached_negative_subscription_has_no_search_or_invitation(processor):
+    processor.membership = MagicMock(check=AsyncMock(return_value=None))
+    processor.lookup = AsyncMock()
+    job = {"kind": "message_new", "peer_id": 100, "payload": {"message": {"id": 42, "text": "address"}}}
+    await processor.plan(job)
+    processor.lookup.assert_not_called()
+    processor.store.plan.assert_awaited_once_with(job, [])
+
+
+@pytest.mark.asyncio
 async def test_text_lookup_failure_keeps_durable_retry_behavior(processor: Processor) -> None:
     processor.lookup = AsyncMock(side_effect=LookupUnavailable())
     with pytest.raises(LookupUnavailable):

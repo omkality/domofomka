@@ -120,7 +120,7 @@ class Processor:
         else:
             raise ValueError("Unsupported inbox event")
 
-    async def _is_member(self, peer: int, *, refresh: bool = False) -> bool:
+    async def _is_member(self, peer: int, *, refresh: bool = False) -> bool | None:
         """Проверить подписку или учесть недавний повторный отказ VK."""
         if self.membership is not None:
             return await self.membership.check(peer, lambda: self._fetch_membership(peer), refresh=refresh)
@@ -146,8 +146,14 @@ class Processor:
             base["reply_to"] = message["id"]
         effects: list[dict[str, Any]] = []
         text = (message.get("text") or "").strip().casefold()
+        start = text == "начать"
         refresh = text == SUBSCRIPTION_CHECK_TEXT.casefold()
-        if text == "начать":
+        member = False if start else await self._is_member(peer, refresh=refresh)
+        if member is None:
+            note(decision="subscription_recently_rejected")
+            await self.store.plan(job, [])
+            return
+        if start:
             note(decision="start_message")
             effects.append(
                 {
@@ -159,7 +165,7 @@ class Processor:
                     ),
                 }
             )
-        elif not (await self._is_member(peer, refresh=refresh)):
+        elif not member:
             note(decision="subscription_required")
             effects.append(
                 {
