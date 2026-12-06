@@ -220,9 +220,11 @@ def apply(
             """).fetchone()[0],
             street_documents=db.execute("SELECT count(*) FROM streets").fetchone()[0],
         )
-        prefix = {"gar_street_word_order": "street_order", "gar_source_field_alignment": "source_fields"}.get(
-            resolution, "source_syntax"
-        )
+        prefix = {
+            "gar_street_word_order": "street_order",
+            "gar_source_field_alignment": "source_fields",
+            "gar_reviewed_locality": "reviewed_locality",
+        }.get(resolution, "source_syntax")
         stats[prefix + "_linked_groups"] = stats.get(prefix + "_linked_groups", 0) + len(links)
         stats[prefix + "_linked_source_rows"] = db.execute(
             r"""
