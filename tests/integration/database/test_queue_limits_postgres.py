@@ -261,15 +261,18 @@ async def test_outgoing_spacing_survives_restart_and_does_not_block_other_peers(
     assert first["peer_id"] == 10
     now[0] += 1
     await queue.finish(first)
-    assert (await queue.claim("bot_outbox")) is None
     other = await queue.claim("bot_outbox")
+    assert other is not None
     assert other["peer_id"] == 20
     await queue.finish(other)
     restarted = await limited(store, interval=5)
     now[0] += 4.9
     assert (await restarted.claim("bot_outbox")) is None
     now[0] += 0.1
-    assert (await restarted.claim("bot_outbox"))["peer_id"] == 10
+    next_page = await restarted.claim("bot_outbox")
+    assert next_page is not None
+    assert next_page["peer_id"] == 10
+    assert next_page["attempts"] == 1
 
 
 @pytest.mark.asyncio

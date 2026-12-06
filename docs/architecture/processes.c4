@@ -112,7 +112,9 @@ views {
       domofomka.postgres.queue.inbox -> domofomka.bot.planner 'Возобновляет обработку; сохраняет лимит хвоста пользователя' { navigateTo requestLifecycle }
     }
     loop 'Есть разрешённые к доставке действия' {
-      domofomka.postgres.queue.outbox -> domofomka.bot.sender 'Выдаёт действие с lease; учитывает порядок и паузу peer_id'
+      domofomka.postgres.queue.outbox -> domofomka.bot.sender 'Выдаёт действие с lease; учитывает порядок и паузу peer_id' {
+        notes 'При паузе диалога назначает next_at и в том же вызове проверяет готовые задания других диалогов.'
+      }
       domofomka.bot.sender -> domofomka.postgres.queue.outbox 'Проверяет владение и актуальность отложенной геометки'
       alt {
         when 'Действие устарело или отменено' {
