@@ -30,8 +30,8 @@ model {
   domofomka = system 'domofomka' {
     bot = container 'Бот VK' {
       description 'Один активный сборщик событий на сообщество. Обработчики и доставка отделены постоянной очередью.'
-      collector = component 'Сбор событий' { description 'runtime.py: Long Poll; batch и курсор ts сохраняются атомарно.' }
-      history = component 'Сверка истории' { description 'recovery.py: watermark, перекрытие окна и идемпотентная запись отсутствующих событий.' }
+      collector = component 'Сбор событий' { description 'runtime.py: Long Poll; события и квитанции сохраняются порциями. Курсор ts записывается с последней порцией.' }
+      history = component 'Сверка истории' { description 'recovery.py: постраничная идемпотентная запись с отдельной паузой между вызовами VK. История диалогов из списка подавления пропускается.' }
       planner = component 'Планирование ответа' { description 'processor.py: запрос к HTTP API, выбор адреса и подъезда, подготовка эффектов без отправки.' }
       presentation = component 'Текст и клавиатуры' { description 'presentation.py и keyboard.py: чистые функции; лимит кнопок, отмена, возврат к адресам.' }
       sender = component 'Доставка' { description 'Асинхронный processor.py deliver: постоянный random_id для send; повтор того же edit; async-транзакция завершения после подтверждения. Лимит соединений QueueStore задаёт QUEUE_DB_MAX_CONCURRENT.' }
@@ -76,7 +76,7 @@ model {
   user -> vk 'Адрес, геометка или кнопка'
   vk -> domofomka.bot.collector 'Long Poll'
   domofomka.bot.collector -> domofomka.postgres.queue.inbox 'Событие'
-  domofomka.bot.collector -> domofomka.postgres.queue.state 'Курсор ts'
+  domofomka.bot.collector -> domofomka.postgres.queue.state 'Курсор ts и квитанции подавления'
   domofomka.bot.history -> vk 'История без отправки сообщений'
   domofomka.bot.history -> domofomka.postgres.queue.inbox 'Отсутствующие события'
   domofomka.postgres.queue.inbox -> domofomka.bot.planner 'Задача с lease'

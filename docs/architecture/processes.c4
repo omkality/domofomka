@@ -5,12 +5,15 @@ views {
     description 'Ветви показывают разные исходы одного запроса; они не выполняются одновременно.'
     user -> vk 'Отправляет текст, геометку или нажатие'
     vk -> domofomka.bot.collector 'Long Poll передаёт событие'
-    domofomka.bot.collector -> domofomka.postgres.queue.inbox 'Атомарно сохраняет событие и курсор Long Poll'
     alt {
       when 'Событие уже сохранено' {
         domofomka.bot.collector -> domofomka.postgres.queue.inbox 'Уникальный event_key исключает повторную обработку'
       }
+      when 'VK ID в списке подавления' {
+        domofomka.bot.collector -> domofomka.postgres.queue.state 'Сохраняет квитанцию события вместе с курсором'
+      }
       else 'Новое событие' {
+        domofomka.bot.collector -> domofomka.postgres.queue.inbox 'Сохраняет события порциями, курсор Long Poll с последней порцией'
         opt 'Это callback-нажатие' {
           domofomka.bot.collector -> domofomka.bot.transport 'Подтверждает записанное нажатие и сообщает cooldown'
           domofomka.bot.transport -> vk 'Снимает индикатор кнопки; учитывает общий RateGate'
@@ -84,7 +87,7 @@ views {
           domofomka.bot.planner -> domofomka.bot.presentation 'Один подъезд: коды сразу; несколько: кнопки; неоднозначность: выбор'
         }
         alt {
-          when 'Повтор одинаковой подсказки в пределах паузы' {
+        when 'Повтор одинаковой подсказки об адресе или подписке в пределах паузы' {
             domofomka.bot.planner -> domofomka.postgres.queue.inbox 'Завершает с hint_suppressed, без нового outbox' {
               notes 'Ответы с кодами не подавляются правилом повторных подсказок. Лимиты пользователей независимы.'
             }
@@ -102,7 +105,7 @@ views {
     opt 'Процесс перезапущен или потерял Long Poll' {
       domofomka.bot.collector -> domofomka.postgres.queue.state 'Читает сохранённый ts'
       domofomka.bot.history -> domofomka.postgres.queue.state 'Читает watermark и окно перекрытия'
-      domofomka.bot.history -> vk 'Ограниченно читает диалоги и историю'
+      domofomka.bot.history -> vk 'Читает диалоги и пропускает историю для ID из списка подавления'
       domofomka.bot.history -> domofomka.postgres.queue.inbox 'Добавляет отсутствующие сообщения с защитой от дублей' {
         notes 'История восстанавливает текст и геометки. Callback, не доставленный и не записанный до остановки, восстановить нельзя.'
       }

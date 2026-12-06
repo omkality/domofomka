@@ -1,10 +1,14 @@
 """Incrementally reconcile VK message history with the durable inbox."""
 
+import asyncio
 import time
+from collections.abc import AsyncIterator, Callable
 from typing import Any
 
 from src.vkbot.http import call_vk
 from src.vkbot.queue import QueueStore, event_record
+
+PAGE_SIZE = 50
 
 
 class Reconciler:
@@ -15,6 +19,16 @@ class Reconciler:
         self.vk = vk
         self.store = store
         self.settings = settings
+        self.request_interval_seconds = getattr(settings, "recovery_request_interval_seconds", 0)
+        self.last_request = float("-inf")
+
+    async def _read(self, method: Callable[..., dict], **params: Any) -> dict:
+        """Разнести фоновые запросы, оставляя общий бюджет VK обработчикам."""
+        delay = self.last_request + self.request_interval_seconds - time.monotonic()
+        if delay > 0:
+            await asyncio.sleep(delay)
+        self.last_request = time.monotonic()
+        return await call_vk(method, count=PAGE_SIZE, **params)
 
     async def run(self) -> int:
         """Добавить отсутствующие входящие сообщения и сохранить watermark сверки."""
@@ -29,7 +43,7 @@ class Reconciler:
         added = 0
         offset = 0
         while True:
-            page = await call_vk(self.vk.messages.getConversations, count=200, offset=offset)
+            page = await self._read(self.vk.messages.getConversations, offset=offset)
             items = page.get("items", [])
             for item in items:
                 conversation = item["conversation"]
@@ -38,24 +52,9 @@ class Reconciler:
                 if item.get("last_message", {}).get("date", 0) < lower:
                     continue
                 peer = conversation["peer"]["id"]
-                history = await self._history(peer, lower)
-                replies = {m["reply_message"]["id"] for m in history if m.get("out") and m.get("reply_message")}
-                last_out = max((m["date"] for m in history if m.get("out")), default=0)
-                records = []
-                for message in sorted(history, key=lambda m: (m["date"], m.get("conversation_message_id", m["id"]))):
-                    if message.get("out") or not lower <= message["date"] <= upper:
-                        continue
-                    if message.get("from_id") != peer:
-                        continue
-                    record = event_record(self.store.group_id, "message_new", {"message": message})
-                    record["payload"]["_event_source"] = "history"
-                    # Pre-installation messages have no local processing ledger.
-                    # Only their trailing unanswered tail is safe to replay.
-                    historical_answer = message["date"] < tracking and message["date"] <= last_out
-                    if historical_answer or message["id"] in replies:
-                        record["status"] = "done"
-                    records.append(record)
-                added += await self.store.ingest(records)
+                if peer in self.store.muted_peers:
+                    continue
+                added += await self._restore_dialogue(peer, lower, upper, tracking)
             offset += len(items)
             if (
                 not items
@@ -67,14 +66,45 @@ class Reconciler:
         await self.store.set_state("reconcile_watermark", upper)
         return added
 
-    async def _history(self, peer: int, lower: float) -> list[dict]:
-        """Прочитать ограниченную историю диалога до заданного watermark."""
+    async def _restore_dialogue(self, peer: int, lower: float, upper: float, tracking: float) -> int:
+        """Сохранять историю постранично, учитывая ответы с более новых страниц."""
+        added = 0
+        replies: set[int] = set()
+        last_out = 0
+        async for batch in self._history_pages(peer, lower):
+            records = []
+            # VK lists newest first. An outgoing reply may refer to a message on
+            # an older page, so keep its ID until we cross that message.
+            for message in batch:
+                if message.get("out"):
+                    last_out = max(last_out, message["date"])
+                    if message.get("reply_message"):
+                        replies.add(message["reply_message"]["id"])
+            for message in sorted(batch, key=lambda m: (m["date"], m.get("conversation_message_id", m["id"]))):
+                if message.get("out") or message.get("from_id") != peer:
+                    continue
+                if message["date"] > upper:
+                    continue
+                answered = message["id"] in replies
+                replies.discard(message["id"])
+                record = event_record(self.store.group_id, "message_new", {"message": message})
+                record["payload"]["_event_source"] = "history"
+                if answered or (message["date"] < tracking and message["date"] <= last_out):
+                    record["status"] = "done"
+                records.append(record)
+            if records:
+                added += await self.store.ingest(records)
+        return added
+
+    async def _history_pages(self, peer: int, lower: float) -> AsyncIterator[list[dict]]:
+        """Читать страницы одного диалога до начала окна восстановления."""
         offset = 0
-        messages = []
         while True:
-            page = await call_vk(self.vk.messages.getHistory, peer_id=peer, count=200, offset=offset)
+            page = await self._read(self.vk.messages.getHistory, peer_id=peer, offset=offset)
             batch = page.get("items", [])
-            messages.extend(m for m in batch if m["date"] >= lower)
+            if not batch:
+                return
+            yield [message for message in batch if message["date"] >= lower]
             offset += len(batch)
-            if not batch or offset >= page.get("count", 0) or min(m["date"] for m in batch) < lower:
-                return messages
+            if offset >= page.get("count", 0) or min(m["date"] for m in batch) < lower:
+                return

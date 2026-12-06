@@ -17,6 +17,7 @@ from src.vkbot.runtime import Runtime, validate_environment
 def queue_mock(**options: Any):
     store = MagicMock(spec=QueueStore, **options)
     store.telemetry = False
+    store.muted_peers = frozenset()
     return store
 
 
@@ -253,13 +254,17 @@ async def test_last_batch_with_one_of_many_entrances_still_requires_selection(pr
 @pytest.mark.asyncio
 async def test_recovery_uses_watermark_and_preserves_untracked_new_requests(settings: SimpleNamespace) -> None:
     store = queue_mock(group_id=1)
+    store.muted_peers = frozenset({9})
     store.get_state.side_effect = lambda key, default=None: {"tracking_started": 100, "reconcile_watermark": 200}.get(
         key, default
     )
     vk = MagicMock()
     vk.messages.getConversations.return_value = {
-        "count": 1,
-        "items": [{"conversation": {"peer": {"type": "user", "id": 10}}, "last_message": {"date": 205}}],
+        "count": 2,
+        "items": [
+            {"conversation": {"peer": {"type": "user", "id": 9}}, "last_message": {"date": 206}},
+            {"conversation": {"peer": {"type": "user", "id": 10}}, "last_message": {"date": 205}},
+        ],
     }
     vk.messages.getHistory.return_value = {
         "count": 3,
@@ -271,10 +276,24 @@ async def test_recovery_uses_watermark_and_preserves_untracked_new_requests(sett
     }
     store.ingest.return_value = 1
     assert (await Reconciler(vk, store, settings).run()) == 1
+    vk.messages.getHistory.assert_called_once_with(peer_id=10, count=50, offset=0)
     records = store.ingest.call_args.args[0]
     assert len(records) == 1
     assert records[0]["payload"]["message"]["id"] == 2
     assert records[0].get("status", "pending") == "pending"
+
+
+@pytest.mark.asyncio
+async def test_muted_callback_is_not_acknowledged(settings: SimpleNamespace) -> None:
+    runtime = object.__new__(Runtime)
+    runtime.settings = settings
+    runtime.gate = RateGate(0)
+    runtime.store = queue_mock()
+    runtime.store.muted_peers = frozenset({10})
+    record = event_record(1, "message_event", {"peer_id": 10, "user_id": 10, "event_id": "muted"})
+    await runtime._acknowledge([record])
+    runtime.store.get_state.assert_not_called()
+    runtime.store.callback_feedback.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -286,6 +305,65 @@ async def test_recovery_does_not_advance_checkpoint_on_failure(settings: SimpleN
     with pytest.raises(ReadTimeout):
         await Reconciler(vk, store, settings).run()
     store.set_state.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_history_commits_pages_and_preserves_replies_across_pages(settings: SimpleNamespace) -> None:
+    store = queue_mock(group_id=1)
+    store.get_state.side_effect = lambda name, default=None: {"tracking_started": 180, "reconcile_watermark": 200}.get(
+        name, default
+    )
+    store.ingest.side_effect = lambda records: len(records)
+    vk = MagicMock()
+    vk.messages.getConversations.return_value = {
+        "count": 1,
+        "items": [{"conversation": {"peer": {"type": "user", "id": 10}}, "last_message": {"date": 205}}],
+    }
+    recent = {"id": 3, "peer_id": 10, "from_id": 10, "date": 204}
+    old = {"id": 1, "peer_id": 10, "from_id": 10, "date": 195}
+    vk.messages.getHistory.side_effect = [
+        {"count": 3, "items": [{"id": 4, "out": 1, "date": 205, "reply_message": {"id": 1}}, recent]},
+        ReadTimeout(),
+    ]
+    reconciler = Reconciler(vk, store, settings)
+    with pytest.raises(ReadTimeout):
+        await reconciler.run()
+    assert store.ingest.call_args.args[0][0]["payload"]["message"] == recent
+    store.set_state.assert_not_called()
+
+    vk.messages.getHistory.side_effect = [
+        {"count": 3, "items": [{"id": 4, "out": 1, "date": 205, "reply_message": {"id": 1}}, recent]},
+        {"count": 3, "items": [old]},
+    ]
+    assert await reconciler.run() == 2
+    assert store.ingest.call_args.args[0][0]["status"] == "done"
+    store.set_state.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_longpoll_writes_cursor_after_all_chunks(settings: SimpleNamespace) -> None:
+    import asyncio
+
+    settings.callback_notice_interval_seconds = 10
+    settings.callback_ack_interval_seconds = 1
+    runtime = object.__new__(Runtime)
+    runtime.settings = settings
+    runtime.store = queue_mock(group_id=1)
+    runtime.store.get_state.return_value = 0
+    runtime.store.ingest.side_effect = lambda records, cursor, **_: len(records)
+    events = [
+        SimpleNamespace(type="message_new", obj={"message": {"id": i, "from_id": i, "peer_id": i}})
+        for i in range(1, 102)
+    ]
+    poll = SimpleNamespace(ts="next", check=MagicMock(side_effect=[events, asyncio.CancelledError]))
+    runtime._longpoll = AsyncMock(return_value=poll)
+    with pytest.raises(asyncio.CancelledError):
+        await runtime._collect()
+    assert [(len(call.args[0]), call.args[1]) for call in runtime.store.ingest.call_args_list] == [
+        (50, None),
+        (50, None),
+        (1, "next"),
+    ]
 
 
 @pytest.mark.asyncio
@@ -337,6 +415,7 @@ async def test_expired_callback_ack_does_not_abort_durable_processing(
         [
             {
                 "kind": "message_event",
+                "peer_id": 100,
                 "event_key": "callback:100:x",
                 "payload": {"event_id": "x", "user_id": 100, "peer_id": 100},
             }
@@ -367,6 +446,7 @@ async def test_callback_feedback_only_shows_text_when_needed(
         [
             {
                 "kind": "message_event",
+                "peer_id": 100,
                 "event_key": "callback:100:x",
                 "payload": {"event_id": "x", "user_id": 100, "peer_id": 100},
             }
@@ -400,6 +480,7 @@ async def test_vk_limit_on_callback_ack_pauses_all_requests_without_immediate_re
         [
             {
                 "kind": "message_event",
+                "peer_id": 100,
                 "event_key": "callback:100:" + event,
                 "payload": {"event_id": event, "user_id": 100, "peer_id": 100},
             }
@@ -422,7 +503,7 @@ async def test_callback_feedback_rate_limit_does_not_call_vk(
     runtime.store.callback_feedback.return_value = None
     client = MagicMock()
     monkeypatch.setattr("src.vkbot.runtime.VkApi", MagicMock(return_value=client))
-    await runtime._acknowledge([{"kind": "message_event", "event_key": "callback:100:x"}])
+    await runtime._acknowledge([{"kind": "message_event", "peer_id": 100, "event_key": "callback:100:x"}])
     client.get_api.return_value.messages.sendMessageEventAnswer.assert_not_called()
 
 
@@ -459,6 +540,7 @@ async def test_acknowledgement_flood_response_pauses_vk_and_stops_batch(
     events = [
         {
             "kind": "message_event",
+            "peer_id": 100,
             "event_key": f"callback:100:{i}",
             "payload": {"event_id": str(i), "peer_id": 100, "user_id": 100},
         }
@@ -509,6 +591,25 @@ async def test_access_error_marker_does_not_disable_text_retries(processor):
     processor._get.return_value.json.return_value = {"extra": {"geocoding_retryable": False}}
     with pytest.raises(LookupUnavailable):
         await processor.lookup("Москва Тестовая 1")
+
+
+@pytest.mark.asyncio
+async def test_subscription_invitation_is_a_hint_and_membership_is_checked_again(processor):
+    processor.vk.groups.isMember.side_effect = [0, 1]
+    processor.lookup = AsyncMock(return_value={"status": "not_found"})
+    job = {
+        "kind": "message_new",
+        "peer_id": 100,
+        "payload": {"message": {"id": 42, "text": "address"}},
+    }
+    await processor.plan(job)
+    hint = processor.store.plan.call_args.args[1][0]
+    assert hint["hint"] is True
+    assert "подпишитесь" in hint["params"]["message"]
+    processor.lookup.assert_not_called()
+    await processor.plan(job)
+    assert processor.vk.groups.isMember.call_count == 2
+    processor.lookup.assert_awaited_once()
 
 
 @pytest.mark.asyncio

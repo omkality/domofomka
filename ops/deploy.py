@@ -161,6 +161,21 @@ class Deployment:
         name = f"{self.project}-{service}-1"
         return json.loads(run(["docker", "inspect", name], capture_output=True).stdout)[0]
 
+    def report_container_state(self, phase: str) -> None:
+        """Вывести безопасные счётчики приложения в журнал развёртывания."""
+        for service in ("queue", "api", "vkbot"):
+            try:
+                container = self.inspect(service)
+                state = container["State"]
+            except (subprocess.CalledProcessError, OSError, ValueError, IndexError, KeyError, TypeError):
+                sys.stdout.write(f"Container state {phase} {service}: unavailable\n")
+                continue
+            sys.stdout.write(
+                f"Container state {phase} {service}: running={state.get('Running')} "
+                f"oom_killed={state.get('OOMKilled')} restarts={container.get('RestartCount')}\n"
+            )
+        sys.stdout.flush()
+
     def verify_environment(self) -> None:
         """Проверить сообщество, исходные данные и готовность существующего PostgreSQL."""
         if self.config.get("VK_GROUP_ID") != self.group or self.config.get("EXPECTED_VK_GROUP_ID") != self.group:
@@ -605,6 +620,7 @@ asyncio.run(redis_ready())
         if manifest.get("catalog_layout"):
             self.maintain_catalog(release, previous)
             return
+        self.report_container_state("before")
         for service in ("api", "bot"):
             cached = subprocess.run(
                 ["docker", "image", "inspect", manifest[service]],
@@ -663,6 +679,7 @@ asyncio.run(redis_ready())
             self.activate(Path(previous["current"]))
             journal.unlink()
             raise
+        self.report_container_state("after")
         if str(release) != previous["current"]:
             write_json(
                 self.state_path,

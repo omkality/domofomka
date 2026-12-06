@@ -67,6 +67,7 @@ class QueueStore:
         message_rate_interval_seconds: float = 0,
         message_rate_burst: int = 2,
         hint_interval_seconds: float = 0,
+        muted_peers: frozenset[int] = frozenset(),
     ) -> None:
         """Задать сообщество, аренду заданий и отдельные лимиты пользователя."""
         if (
@@ -80,6 +81,7 @@ class QueueStore:
         self.lease_seconds = lease_seconds
         self.telemetry = telemetry
         self.environment = "unknown"
+        self.muted_peers = muted_peers
         # Runtime supplies the configured limits; maintenance clients need not.
         self.max_pending_messages_per_peer = max_pending_messages_per_peer
         self.reply_interval_seconds = reply_interval_seconds
@@ -405,14 +407,17 @@ class QueueStore:
                 await conn.execute(
                     r"""
                 SELECT
-                  status,
-                  completed_at
+                  o.status,
+                  o.completed_at
                 FROM
-                  bot_outbox
+                  bot_outbox AS o
+                INNER JOIN
+                  bot_inbox AS i ON i.id = o.inbox_id AND i.group_id = o.group_id
                 WHERE
-                  inbox_id = %s
-                  AND effect_index = %s
-                  AND group_id = %s
+                  o.inbox_id = %s
+                  AND o.effect_index = %s
+                  AND o.group_id = %s
+                  AND NOT (i.payload ? '_queue_disposition')
                 """,
                     (state["inbox_id"], state["effect_index"], self.group_id),
                 )
@@ -540,8 +545,9 @@ class QueueStore:
             )
             if self.max_pending_messages_per_peer is not None:
                 await self._queue_lock(conn)
-                peers = await (
-                    await conn.execute(
+                async with conn.cursor("pending_peers") as peers:
+                    peers.itersize = 128
+                    await peers.execute(
                         r"""
                     SELECT
                       peer_id
@@ -562,9 +568,8 @@ class QueueStore:
                     """,
                         (self.group_id, self.group_id),
                     )
-                ).fetchall()
-                for row in peers:
-                    await self._trim_pending(conn, row["peer_id"])
+                    async for row in peers:
+                        await self._trim_pending(conn, row["peer_id"])
 
     async def get_state(self, name: str, default: Any = None) -> Any:
         """Прочитать именованное состояние сообщества с указанным значением по умолчанию."""
@@ -622,14 +627,18 @@ class QueueStore:
         notice_interval: float = 10,
         ack_interval: float = 1,
     ) -> int:
-        """Атомарно сохранить новые события, дедупликацию и курсор Long Poll."""
+        """Атомарно сохранить новые события, квитанции подавления и курсор Long Poll."""
         added = 0
         async with self.connect() as conn:
             # Serializes receipt compaction with both collector and history replay.
             await self._queue_lock(conn)
             peers = set()
+            muted_keys = []
             for record in records:
                 assert record["group_id"] == self.group_id
+                if record["peer_id"] in self.muted_peers:
+                    muted_keys.append(record["event_key"])
+                    continue
                 if await (
                     await conn.execute(
                         r"""
@@ -724,6 +733,14 @@ class QueueStore:
                     )
                 if row and self.telemetry:
                     await self._observe(conn, row["id"])
+            if muted_keys:
+                await conn.execute(
+                    r"""
+                    INSERT INTO bot_receipts (group_id, event_key)
+                    SELECT %s, unnest(%s::text[]) ON CONFLICT DO NOTHING
+                    """,
+                    (self.group_id, muted_keys),
+                )
             for peer in sorted(peers):
                 await self._trim_pending(conn, peer)
             if cursor is not None:
@@ -1008,6 +1025,7 @@ class QueueStore:
                       {table} AS q
                     WHERE
                       q.group_id = %s
+                      AND q.peer_id <> ALL (%s::bigint[])
                       AND (
                         (q.status IN ('pending', 'deferred') AND q.next_at <= %s)
                         OR (q.status = 'processing' AND q.lease_until < %s)
@@ -1030,7 +1048,7 @@ class QueueStore:
                     LIMIT
                       1
                     """,
-                        (self.group_id, now, now),
+                        (self.group_id, list(self.muted_peers), now, now),
                     )
                 ).fetchone()
                 if not row:
