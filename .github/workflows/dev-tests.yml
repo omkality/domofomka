@@ -15,6 +15,10 @@ on:
         description: Order dev catalog streets to reduce disk reads (one-time maintenance)
         type: boolean
         default: false
+      latency_snapshot:
+        description: Print aggregate queue and latency metrics without switching the application
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
@@ -28,9 +32,11 @@ jobs:
           TARGET: ${{ inputs.environment }}
           PROD_ENABLED: ${{ vars.PROD_DEPLOY_ENABLED }}
           OPTIMIZE_CATALOG: ${{ inputs.optimize_catalog }}
+          LATENCY_SNAPSHOT: ${{ inputs.latency_snapshot }}
         run: |
           if [ "$EVENT" = workflow_dispatch ]; then
             if [ "$OPTIMIZE_CATALOG" = true ]; then test "$TARGET" = dev; fi
+            if [ "$LATENCY_SNAPSHOT" = true ]; then test "$OPTIMIZE_CATALOG" != true; fi
             if [ "$TARGET" = dev ]; then test "$REF" = refs/heads/dev;
             else test "$REF" = refs/heads/master && test "$PROD_ENABLED" = true; fi
           fi
@@ -215,6 +221,7 @@ jobs:
           BOT_IMAGE_BYTES: ${{ needs.tests.outputs.bot_bytes }}
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           CATALOG_LAYOUT: ${{ github.event_name == 'workflow_dispatch' && inputs.optimize_catalog && 'street-key-v1' || '' }}
+          LATENCY_SNAPSHOT: ${{ github.event_name == 'workflow_dispatch' && inputs.latency_snapshot && '1' || '' }}
         run: python tools/operations/ci_send.py
       - name: Record release manifest
         if: always()

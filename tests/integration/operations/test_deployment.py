@@ -11,7 +11,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from ops.deploy import Deployment, street_layout_sql, validate_manifest
+from ops.deploy import Deployment, main, street_layout_sql, validate_manifest
 from ops.receive_release import unpack, verify_source
 from tests.paths import ROOT
 from tools.operations.ci_image_refs import published_image
@@ -65,6 +65,28 @@ def test_release_rejects_wrong_target_mutable_images_and_foreign_registry(field,
 def test_ci_release_cannot_select_legacy_runtime():
     with pytest.raises(ValueError, match="administrator-frozen"):
         validate_manifest(dict(manifest(), runtime="legacy-v1"), "dev")
+
+
+def test_latency_snapshot_leaves_running_release_untouched(tmp_path, monkeypatch):
+    deployment, _, candidate, previous = prepare(tmp_path)
+    (candidate / "release.json").write_text(json.dumps(dict(manifest(), latency_snapshot=True)))
+    calls = []
+    monkeypatch.setattr("ops.deploy.Deployment", lambda *_: deployment)
+    monkeypatch.setattr(deployment, "report_latency", lambda: calls.append("snapshot"))
+    monkeypatch.setattr(deployment, "recover_pending", lambda: pytest.fail("Snapshot must not recover releases"))
+    monkeypatch.setattr(deployment, "deploy", lambda *_: pytest.fail("Snapshot must not switch applications"))
+    monkeypatch.setattr(
+        "sys.argv",
+        ["deploy.py", "deploy", "--root", str(tmp_path), "--environment", "dev", "--release", str(candidate)],
+    )
+    main()
+    assert calls == ["snapshot"]
+    assert json.loads(deployment.state_path.read_text()) == previous
+
+
+def test_latency_snapshot_cannot_request_catalog_maintenance():
+    with pytest.raises(ValueError, match="Invalid latency snapshot"):
+        validate_manifest(dict(manifest(), latency_snapshot=True, catalog_layout="street-key-v1"), "dev")
 
 
 @pytest.mark.parametrize(("target", "layout"), [("prod", "street-key-v1"), ("dev", "arbitrary-sql")])
