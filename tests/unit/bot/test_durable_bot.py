@@ -2,7 +2,7 @@ import json
 import time
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import ANY, AsyncMock, MagicMock
 
 import pytest
 import pytest_asyncio
@@ -606,10 +606,26 @@ async def test_subscription_invitation_is_a_hint_and_membership_is_checked_again
     hint = processor.store.plan.call_args.args[1][0]
     assert hint["hint"] is True
     assert "подпишитесь" in hint["params"]["message"]
+    assert json.loads(hint["params"]["keyboard"])["buttons"][0][0]["action"]["label"] == "Проверить подписку"
     processor.lookup.assert_not_called()
     await processor.plan(job)
     assert processor.vk.groups.isMember.call_count == 2
     processor.lookup.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_explicit_subscription_check_does_not_send_an_address_lookup(processor):
+    processor.membership = MagicMock(check=AsyncMock(return_value=True))
+    processor.lookup = AsyncMock()
+    job = {
+        "kind": "message_new",
+        "peer_id": 100,
+        "payload": {"message": {"id": 42, "text": "Проверить подписку"}},
+    }
+    await processor.plan(job)
+    processor.membership.check.assert_awaited_once_with(100, ANY, refresh=True)
+    processor.lookup.assert_not_called()
+    assert "Подписка подтверждена" in processor.store.plan.call_args.args[1][0]["params"]["message"]
 
 
 @pytest.mark.asyncio

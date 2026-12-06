@@ -12,10 +12,12 @@ from src.infrastructure.telemetry import active, measured, merge, note, search_r
 from src.vkbot.http import RateGate, RateSession, VkApi, call_vk
 from src.vkbot.keyboard import (
     INLINE_BUTTON_LIMIT,
+    SUBSCRIPTION_CHECK_TEXT,
     get_location_keyboard,
+    get_subscription_keyboard,
     serialize_inline_keyboard,
 )
-from src.vkbot.membership import MembershipBatch
+from src.vkbot.membership import MembershipCache
 from src.vkbot.presentation import (
     ADDRESS_PAGE_SIZE,
     address_choices,
@@ -36,7 +38,7 @@ class Processor:
     """Планировщик ответов и исполнитель сохранённых действий VK."""
 
     def __init__(
-        self, settings: Any, store: QueueStore, gate: RateGate, membership: MembershipBatch | None = None
+        self, settings: Any, store: QueueStore, gate: RateGate, membership: MembershipCache | None = None
     ) -> None:
         """Подключить очередь, VK-клиент и параметры планирования ответов."""
         self.settings = settings
@@ -118,11 +120,18 @@ class Processor:
         else:
             raise ValueError("Unsupported inbox event")
 
-    async def _is_member(self, peer: int) -> bool:
-        """Проверить подписку, при наличии общего клиента присоединившись к пакету."""
+    async def _is_member(self, peer: int, *, refresh: bool = False) -> bool:
+        """Проверить подписку или учесть недавний повторный отказ VK."""
         if self.membership is not None:
-            return await self.membership.check(peer)
-        return bool(await call_vk(self.vk.groups.isMember, group_id=self.settings.vk_group_id, user_id=peer))
+            return await self.membership.check(peer, lambda: self._fetch_membership(peer), refresh=refresh)
+        return await self._fetch_membership(peer)
+
+    async def _fetch_membership(self, peer: int) -> bool:
+        """Принять только явно указанный VK результат проверки подписки."""
+        member = await call_vk(self.vk.groups.isMember, group_id=self.settings.vk_group_id, user_id=peer)
+        if type(member) not in (int, bool) or member not in (0, 1):
+            raise RuntimeError("Unexpected VK membership response")
+        return bool(member)
 
     async def _message(self, job: dict) -> None:
         """Подготовить ответ на входящее сообщение, не отправляя его в VK."""
@@ -136,7 +145,9 @@ class Processor:
         if message.get("id"):
             base["reply_to"] = message["id"]
         effects: list[dict[str, Any]] = []
-        if message.get("text", "").strip().lower() == "начать":
+        text = (message.get("text") or "").strip().casefold()
+        refresh = text == SUBSCRIPTION_CHECK_TEXT.casefold()
+        if text == "начать":
             note(decision="start_message")
             effects.append(
                 {
@@ -148,12 +159,24 @@ class Processor:
                     ),
                 }
             )
-        elif not (await self._is_member(peer)):
+        elif not (await self._is_member(peer, refresh=refresh)):
             note(decision="subscription_required")
             effects.append(
                 {
                     "method": "send",
-                    "params": dict(base, message="Пожалуйста, подпишитесь на группу", keyboard=get_location_keyboard()),
+                    "params": dict(
+                        base, message="Пожалуйста, подпишитесь на группу", keyboard=get_subscription_keyboard()
+                    ),
+                    "hint": True,
+                }
+            )
+        elif refresh:
+            effects.append(
+                {
+                    "method": "send",
+                    "params": dict(
+                        base, message="Подписка подтверждена. Пришлите адрес.", keyboard=get_location_keyboard()
+                    ),
                     "hint": True,
                 }
             )

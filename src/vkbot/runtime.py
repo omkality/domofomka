@@ -17,7 +17,7 @@ from src.infrastructure.telemetry import (
     span,
 )
 from src.vkbot.http import VK_RATE_LIMIT_CODES, RateGate, RateSession, VkApi, call_vk
-from src.vkbot.membership import MembershipBatch
+from src.vkbot.membership import MembershipCache
 from src.vkbot.processor import Processor
 from src.vkbot.queue import QueueStore, event_record, retry_delay, safe_error
 from src.vkbot.recovery import Reconciler
@@ -92,20 +92,15 @@ class Runtime:
                 raise RuntimeError("Another runtime already owns this VK community")
             if self.store.muted_peers:
                 logger.warning("Incident peer mute active count=%d", len(self.store.muted_peers))
-            with RateSession(self.gate) as session:
-                vk = VkApi(token=self.settings.vk_group_token, api_version="5.199", session=session).get_api()
-                membership = MembershipBatch(vk.groups.isMember, self.settings.vk_group_id)
-                try:
-                    async with asyncio.TaskGroup() as tasks:
-                        tasks.create_task(self._guard(guard))
-                        tasks.create_task(self._collect())
-                        tasks.create_task(self._reconcile())
-                        tasks.create_task(self._maintenance())
-                        for index in range(self.settings.queue_workers):
-                            tasks.create_task(self._worker("bot_inbox", index, membership))
-                            tasks.create_task(self._worker("bot_outbox", index))
-                finally:
-                    await membership.close()
+            membership = MembershipCache(getattr(self.settings, "vk_negative_membership_ttl_seconds", 20))
+            async with asyncio.TaskGroup() as tasks:
+                tasks.create_task(self._guard(guard))
+                tasks.create_task(self._collect(membership))
+                tasks.create_task(self._reconcile())
+                tasks.create_task(self._maintenance())
+                for index in range(self.settings.queue_workers):
+                    tasks.create_task(self._worker("bot_inbox", index, membership))
+                    tasks.create_task(self._worker("bot_outbox", index))
 
     async def _maintenance(self) -> None:
         """Периодически очищать допустимые записи и проверять состояние хранения."""
@@ -221,7 +216,7 @@ class Runtime:
         finally:
             session.close()
 
-    async def _collect(self) -> None:
+    async def _collect(self, membership: MembershipCache | None = None) -> None:
         """Собирать события VK и сохранять их вместе с курсором до обработки."""
         poll = None
         while True:
@@ -236,6 +231,10 @@ class Runtime:
                 records = []
                 for event in events:
                     kind = event.type.value if hasattr(event.type, "value") else str(event.type)
+                    if kind == "group_join" and membership is not None:
+                        peer = event.obj.get("user_id")
+                        if type(peer) is int and peer > 0:
+                            membership.invalidate(peer)
                     if kind in {"message_new", "message_event"}:
                         try:
                             record = event_record(self.store.group_id, kind, dict(event.obj))
@@ -304,7 +303,7 @@ class Runtime:
             if not await self.store.renew(table, job):
                 return
 
-    async def _worker(self, table: str, index: int, membership: MembershipBatch | None = None) -> None:
+    async def _worker(self, table: str, index: int, membership: MembershipCache | None = None) -> None:
         """Обрабатывать разрешённые задания очереди, сохраняя исход попытки."""
         processor = Processor(self.settings, self.store, self.gate, membership)
         try:
