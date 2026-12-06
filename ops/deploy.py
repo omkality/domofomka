@@ -51,14 +51,15 @@ WITH recent AS MATERIALIZED (
     SELECT id, occurred_at, received_at, outcome ->> 'last_delivery_at' AS delivered_at,
            outcome ? 'result' AS searched
     FROM request_log
-    WHERE group_id = :group_id AND updated_at >= now() - interval '20 minutes'
-      AND received_at >= now() - interval '20 minutes'
+    WHERE group_id = :group_id AND updated_at >= now() - make_interval(secs => :window_seconds)
+      AND received_at >= now() - make_interval(secs => :window_seconds)
     ORDER BY updated_at DESC
     LIMIT 2000
 ), stages AS MATERIALIZED (
     SELECT s.request_id, s.stage, s.started_at, s.duration_ms, s.status
     FROM recent r JOIN request_spans s ON s.request_id = r.id
-    WHERE s.stage IN ('api.lookup', 'inbox.process', 'outbox.deliver', 'vk.rate_limit_wait', 'network.retry_wait')
+    WHERE s.stage IN ('api.lookup', 'inbox.process', 'outbox.deliver',
+                      'vk.rate_limit_wait', 'network.retry_wait', 'vk.membership_batch')
 ), delays AS (
     SELECT 'vk_event_to_inbox' AS stage, extract(epoch FROM received_at - occurred_at) * 1000 AS ms
     FROM recent WHERE occurred_at IS NOT NULL
@@ -71,7 +72,7 @@ WITH recent AS MATERIALIZED (
     FROM (
         SELECT min(started_at) FILTER (WHERE stage = 'outbox.deliver') AS first_send,
                min(started_at + duration_ms * interval '1 millisecond')
-                   FILTER (WHERE stage = 'inbox.process' AND status = 'ok') AS inbox_end
+                   FILTER (WHERE stage = 'inbox.process' AND status = 'success') AS inbox_end
         FROM stages GROUP BY request_id
     ) AS delivery
     UNION ALL
@@ -88,19 +89,19 @@ FROM delays WHERE ms IS NOT NULL GROUP BY stage ORDER BY stage;
 \echo Recent recorded VK attempts
 WITH recent AS MATERIALIZED (
     SELECT id FROM request_log
-    WHERE group_id = :group_id AND updated_at >= now() - interval '20 minutes'
+    WHERE group_id = :group_id AND updated_at >= now() - make_interval(secs => :window_seconds)
     ORDER BY updated_at DESC
     LIMIT 2000
 )
 SELECT CASE WHEN n.operation IN ('groups.isMember', 'messages.send', 'messages.edit')
             THEN n.operation ELSE 'other' END AS operation,
        CASE WHEN n.route IN ('direct', 'ru_proxy') THEN n.route ELSE 'other' END AS route,
-       count(*) AS attempts, count(*) FILTER (WHERE s.status <> 'ok') AS errors,
+       count(*) AS attempts, count(*) FILTER (WHERE s.status = 'error') AS errors,
        count(*) FILTER (WHERE n.http_status = 429 OR n.provider_error_code IN ('6','9','29')) AS rate_limits,
        round(percentile_cont(0.95) WITHIN GROUP (ORDER BY s.duration_ms)) AS p95_ms
 FROM recent r JOIN request_spans s ON s.request_id = r.id
 JOIN network_attempts n ON n.span_id = s.id
-WHERE n.target = 'vk' AND s.started_at >= now() - interval '20 minutes'
+WHERE n.target = 'vk' AND s.started_at >= now() - make_interval(secs => :window_seconds)
 GROUP BY 1, 2 ORDER BY 1, 2;
 """
 
@@ -133,6 +134,10 @@ def validate_manifest(value: dict, target: str) -> dict:
         value.get("latency_snapshot") and value.get("catalog_layout")
     ):
         raise ValueError("Invalid latency snapshot request")
+    if type(value.get("latency_followup", False)) is not bool or (
+        value.get("latency_followup") and (value.get("latency_snapshot") or value.get("catalog_layout"))
+    ):
+        raise ValueError("Invalid latency follow-up request")
     if value.get("schema_migrations", 0) not in {0, 1}:
         raise ValueError("Unsupported migration protocol")
     for service, pattern in IMAGES.items():
@@ -255,7 +260,7 @@ class Deployment:
             )
         sys.stdout.flush()
 
-    def report_latency(self) -> None:
+    def report_latency(self, window_seconds: int = 1200) -> None:
         """Прочитать только агрегаты очереди и телеметрии с лимитами времени."""
         self.report_container_state("latency")
         run(
@@ -278,6 +283,8 @@ class Deployment:
                 "ON_ERROR_STOP=1",
                 "-v",
                 f"group_id={self.group}",
+                "-v",
+                f"window_seconds={window_seconds}",
             ],
             input=LATENCY_SQL,
             timeout=25,
@@ -801,6 +808,7 @@ asyncio.run(redis_ready())
         journal.unlink()
         self.cleanup()
         sys.stdout.write(f"Healthy {self.target} release {manifest['revision']}\n")
+        sys.stdout.flush()
 
     def rollback(self, legacy_v1: bool = False) -> None:
         """Вернуть сохранённый выпуск без автоматического отката SQL-схемы."""
@@ -984,6 +992,13 @@ def main() -> None:
             deployment.rollback(args.legacy_v1)
         else:
             deployment.deploy(args.release.resolve())
+
+    if args.action == "deploy" and manifest.get("latency_followup"):
+        time.sleep(45)
+        try:
+            deployment.report_latency(window_seconds=45)
+        except (subprocess.SubprocessError, OSError):
+            sys.stdout.write("Post-release latency snapshot unavailable\n")
 
 
 if __name__ == "__main__":
