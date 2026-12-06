@@ -58,6 +58,29 @@ async def pending_messages(store):
 
 
 @pytest.mark.asyncio
+async def test_incident_mute_holds_backlog_and_receipts_only_new_muted_events(store):
+    await store.ingest([record(store, peer=10, cmid=1), record(store, peer=20, cmid=1)])
+    for peer in (10, 20):
+        job = await store.claim("bot_inbox")
+        assert job["peer_id"] == peer
+        await store.plan(job, [{"method": "send", "params": {"peer_id": peer, "message": "reply"}}])
+
+    await store.ingest([record(store, peer=10, cmid=2)])
+    queue = QueueStore(store.dsn, store.group_id, muted_peers=frozenset({10}))
+    callback = event_record(store.group_id, "message_event", {"peer_id": 10, "user_id": 10, "event_id": "muted"})
+    mixed = [record(store, peer=10, cmid=3), callback, record(store, peer=20, cmid=2)]
+    assert await queue.ingest(mixed, cursor="after-muted") == 1
+    assert await queue.get_state("longpoll_ts") == "after-muted"
+    assert (await queue.claim("bot_inbox"))["peer_id"] == 20
+    assert (await queue.claim("bot_outbox"))["peer_id"] == 20
+    assert await queue.claim("bot_inbox") is None
+    assert await queue.claim("bot_outbox") is None
+    assert await store.ingest(mixed) == 0
+    assert (await store.claim("bot_inbox"))["event_key"] == "message:10:cmid:2"
+    assert (await store.claim("bot_outbox"))["peer_id"] == 10
+
+
+@pytest.mark.asyncio
 async def test_backlog_keeps_latest_three_by_message_time_and_replay_does_not_resurrect_them(
     store,
 ):

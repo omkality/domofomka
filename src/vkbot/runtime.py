@@ -22,6 +22,7 @@ from src.vkbot.queue import QueueStore, event_record, retry_delay, safe_error
 from src.vkbot.recovery import Reconciler
 
 logger = logging.getLogger(__name__)
+INGEST_BATCH_SIZE = 50
 
 
 def validate_environment(settings: Any) -> None:
@@ -53,6 +54,7 @@ class Runtime:
             message_rate_interval_seconds=getattr(settings, "message_rate_interval_seconds", 5),
             message_rate_burst=getattr(settings, "message_rate_burst", 2),
             hint_interval_seconds=getattr(settings, "message_hint_interval_seconds", 15),
+            muted_peers=getattr(settings, "incident_muted_peers", frozenset()),
         )
         self.store.environment = settings.app_environment
         self.gate = RateGate(settings.vk_min_interval_seconds)
@@ -87,6 +89,8 @@ class Runtime:
             ).fetchone()
             if not row["locked"]:
                 raise RuntimeError("Another runtime already owns this VK community")
+            if self.store.muted_peers:
+                logger.warning("Incident peer mute active count=%d", len(self.store.muted_peers))
             async with asyncio.TaskGroup() as tasks:
                 tasks.create_task(self._guard(guard))
                 tasks.create_task(self._collect())
@@ -179,7 +183,7 @@ class Runtime:
         try:
             vk = VkApi(token=self.settings.vk_group_token, api_version="5.199", session=session).get_api()
             for record in records:
-                if record["kind"] != "message_event":
+                if record["kind"] != "message_event" or record["peer_id"] in self.store.muted_peers:
                     continue
                 if (await self.store.get_state("vk_paused_until", 0)) > time.time():
                     break
@@ -232,19 +236,24 @@ class Runtime:
                             records.append(record)
                         except (KeyError, ValueError):
                             logger.warning("Unsupported incoming event kind=%s", kind)
-                # Do not fetch the next batch until this batch AND cursor are durable.
+                # Commit bounded transactions. Only the last one advances the cursor.
+                offset = 0
+                count = 0
                 while True:
                     try:
-                        count = await self.store.ingest(
-                            records,
-                            str(poll.ts),
+                        end = offset + INGEST_BATCH_SIZE
+                        count += await self.store.ingest(
+                            records[offset:end],
+                            str(poll.ts) if end >= len(records) else None,
                             callback_window=self.settings.anti_spam_time,
                             notice_interval=self.settings.callback_notice_interval_seconds,
                             ack_interval=self.settings.callback_ack_interval_seconds,
                         )
-                        if count:
-                            logger.info("Stored incoming events count=%d", count)
-                        break
+                        if end >= len(records):
+                            if count:
+                                logger.debug("Stored incoming events count=%d", count)
+                            break
+                        offset = end
                     except Exception as exc:
                         logger.error("Inbox persistence unavailable error=%s", safe_error(exc))
                         await asyncio.sleep(network_settings.bot_restart_delay_seconds)
@@ -309,7 +318,7 @@ class Runtime:
                     try:
                         operation = processor.plan if table == "bot_inbox" else processor.deliver
                         await self._observed_job(operation, table, job)
-                        logger.info("Queue job complete queue=%s id=%s worker=%s", table, job["id"], index)
+                        logger.debug("Queue job complete queue=%s id=%s worker=%s", table, job["id"], index)
                     except Exception as exc:
                         code = getattr(exc, "code", None)
                         permanent = isinstance(exc, (ValueError, KeyError, TypeError)) or code in {

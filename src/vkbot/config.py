@@ -1,6 +1,6 @@
 """Параметры приложения и их проверка при запуске."""
 
-from typing import Literal
+from typing import Annotated, Literal
 
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -26,6 +26,9 @@ class VKBotSettings(BaseSettings):
 
     queue_database_url: str
     queue_workers: int = 2
+    incident_muted_peers: frozenset[Annotated[int, Field(strict=True, gt=0, le=2**63 - 1)]] = Field(
+        default_factory=frozenset, max_length=10000
+    )
     queue_max_pending_messages_per_peer: int = Field(default=3, ge=1, le=100)
     outbox_peer_min_interval_seconds: float = Field(default=2, gt=0)
     message_rate_interval_seconds: float = Field(default=5, ge=0, le=60)
@@ -48,6 +51,7 @@ class VKBotSettings(BaseSettings):
     callback_ack_interval_seconds: float = 1
     vk_min_interval_seconds: float = 0.4
     recovery_interval_seconds: float = 300
+    recovery_request_interval_seconds: float = Field(default=2, ge=0, le=60)
     recovery_overlap_seconds: int = 900
     recovery_bootstrap_seconds: int = 86400
     app_environment: str = "production"
