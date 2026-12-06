@@ -48,6 +48,8 @@ def main() -> None:
     }
     if os.environ.get("CATALOG_LAYOUT"):
         manifest["catalog_layout"] = os.environ["CATALOG_LAYOUT"]
+    if os.environ.get("LATENCY_SNAPSHOT") == "1":
+        manifest["latency_snapshot"] = True
     buffer = io.BytesIO()
     with tarfile.open(fileobj=buffer, mode="w") as archive:
         for name in ("compose.deploy.yml", "ops/deploy.py"):

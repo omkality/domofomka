@@ -29,6 +29,81 @@ TARGETS = {
     "prod": ("domofomka", ".env", "213361259", "8000"),
 }
 
+LATENCY_SQL = r"""
+SELECT 'inbox' AS queue, status, count(*) AS jobs,
+       round(extract(epoch FROM now()) - min(created_at)) AS oldest_seconds
+FROM bot_inbox
+WHERE group_id = :group_id AND status IN ('pending', 'processing', 'deferred', 'failed')
+GROUP BY status
+UNION ALL
+SELECT 'outbox', o.status, count(*), round(extract(epoch FROM now()) - min(i.created_at))
+FROM bot_outbox o JOIN bot_inbox i ON i.id = o.inbox_id AND i.group_id = o.group_id
+WHERE o.group_id = :group_id AND o.status IN ('pending', 'processing', 'deferred', 'failed')
+GROUP BY o.status
+ORDER BY 1, 2;
+
+SELECT coalesce(round(greatest(0, (value #>> '{}')::double precision - extract(epoch FROM now()))), 0)
+       AS vk_pause_remaining_seconds
+FROM bot_state WHERE group_id = :group_id AND name = 'vk_paused_until';
+
+\echo Recent request timings in milliseconds
+WITH recent AS MATERIALIZED (
+    SELECT id, occurred_at, received_at, outcome ->> 'last_delivery_at' AS delivered_at,
+           outcome ? 'result' AS searched
+    FROM request_log
+    WHERE group_id = :group_id AND updated_at >= now() - interval '20 minutes'
+      AND received_at >= now() - interval '20 minutes'
+    ORDER BY updated_at DESC
+    LIMIT 2000
+), stages AS MATERIALIZED (
+    SELECT s.request_id, s.stage, s.started_at, s.duration_ms, s.status
+    FROM recent r JOIN request_spans s ON s.request_id = r.id
+    WHERE s.stage IN ('api.lookup', 'inbox.process', 'outbox.deliver', 'vk.rate_limit_wait', 'network.retry_wait')
+), delays AS (
+    SELECT 'vk_event_to_inbox' AS stage, extract(epoch FROM received_at - occurred_at) * 1000 AS ms
+    FROM recent WHERE occurred_at IS NOT NULL
+    UNION ALL
+    SELECT 'inbox_wait', extract(epoch FROM min(s.started_at) - r.received_at) * 1000
+    FROM recent r JOIN stages s ON s.request_id = r.id AND s.stage = 'inbox.process'
+    GROUP BY r.id, r.received_at
+    UNION ALL
+    SELECT 'outbox_wait', extract(epoch FROM first_send - inbox_end) * 1000
+    FROM (
+        SELECT min(started_at) FILTER (WHERE stage = 'outbox.deliver') AS first_send,
+               min(started_at + duration_ms * interval '1 millisecond')
+                   FILTER (WHERE stage = 'inbox.process' AND status = 'ok') AS inbox_end
+        FROM stages GROUP BY request_id
+    ) AS delivery
+    UNION ALL
+    SELECT stage, duration_ms FROM stages
+    UNION ALL
+    SELECT 'address_delivery', (delivered_at::double precision - extract(epoch FROM received_at)) * 1000
+    FROM recent WHERE delivered_at IS NOT NULL AND searched
+)
+SELECT stage, count(*) AS samples,
+       round(percentile_cont(0.5) WITHIN GROUP (ORDER BY greatest(0, ms))) AS p50_ms,
+       round(percentile_cont(0.95) WITHIN GROUP (ORDER BY greatest(0, ms))) AS p95_ms
+FROM delays WHERE ms IS NOT NULL GROUP BY stage ORDER BY stage;
+
+\echo Recent recorded VK attempts
+WITH recent AS MATERIALIZED (
+    SELECT id FROM request_log
+    WHERE group_id = :group_id AND updated_at >= now() - interval '20 minutes'
+    ORDER BY updated_at DESC
+    LIMIT 2000
+)
+SELECT CASE WHEN n.operation IN ('groups.isMember', 'messages.send', 'messages.edit')
+            THEN n.operation ELSE 'other' END AS operation,
+       CASE WHEN n.route IN ('direct', 'ru_proxy') THEN n.route ELSE 'other' END AS route,
+       count(*) AS attempts, count(*) FILTER (WHERE s.status <> 'ok') AS errors,
+       count(*) FILTER (WHERE n.http_status = 429 OR n.provider_error_code IN ('6','9','29')) AS rate_limits,
+       round(percentile_cont(0.95) WITHIN GROUP (ORDER BY s.duration_ms)) AS p95_ms
+FROM recent r JOIN request_spans s ON s.request_id = r.id
+JOIN network_attempts n ON n.span_id = s.id
+WHERE n.target = 'vk' AND s.started_at >= now() - interval '20 minutes'
+GROUP BY 1, 2 ORDER BY 1, 2;
+"""
+
 # Older immutable release images retain their original module layout. Select
 # inside the image so rollback does not depend on today's source tree.
 CATALOG_ENTRYPOINT = (
@@ -54,6 +129,10 @@ def validate_manifest(value: dict, target: str) -> dict:
         raise ValueError("Invalid release environment or commit")
     if value.get("catalog_layout") and (target != "dev" or value["catalog_layout"] != "street-key-v1"):
         raise ValueError("Invalid catalog layout request; dev-only maintenance")
+    if type(value.get("latency_snapshot", False)) is not bool or (
+        value.get("latency_snapshot") and value.get("catalog_layout")
+    ):
+        raise ValueError("Invalid latency snapshot request")
     if value.get("schema_migrations", 0) not in {0, 1}:
         raise ValueError("Unsupported migration protocol")
     for service, pattern in IMAGES.items():
@@ -175,6 +254,34 @@ class Deployment:
                 f"oom_killed={state.get('OOMKilled')} restarts={container.get('RestartCount')}\n"
             )
         sys.stdout.flush()
+
+    def report_latency(self) -> None:
+        """Прочитать только агрегаты очереди и телеметрии с лимитами времени."""
+        self.report_container_state("latency")
+        run(
+            [
+                "docker",
+                "exec",
+                "-i",
+                "-e",
+                "PGOPTIONS=-c default_transaction_read_only=on -c statement_timeout=5000 -c lock_timeout=1000",
+                f"{self.project}-queue-1",
+                "psql",
+                "-X",
+                "-U",
+                "domofomka",
+                "-d",
+                "domofomka",
+                "-P",
+                "pager=off",
+                "-v",
+                "ON_ERROR_STOP=1",
+                "-v",
+                f"group_id={self.group}",
+            ],
+            input=LATENCY_SQL,
+            timeout=25,
+        )
 
     def verify_environment(self) -> None:
         """Проверить сообщество, исходные данные и готовность существующего PostgreSQL."""
@@ -866,6 +973,12 @@ def main() -> None:
         signal.signal(signum, interrupted)
     with (deployment.home / "deploy.lock").open("w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if args.action == "deploy":
+            release = args.release.resolve()
+            manifest = validate_manifest(json.loads((release / "release.json").read_text()), args.environment)
+            if manifest.get("latency_snapshot"):
+                deployment.report_latency()
+                return
         deployment.recover_pending()
         if args.action == "rollback":
             deployment.rollback(args.legacy_v1)
