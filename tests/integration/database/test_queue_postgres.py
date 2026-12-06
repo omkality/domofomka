@@ -429,6 +429,44 @@ async def test_message_rate_keeps_latest_correction_without_blocking_other_users
 
 
 @pytest.mark.asyncio
+async def test_sustained_message_budget_only_delays_a_busy_peer_when_another_is_waiting(store):
+    from unittest.mock import patch
+
+    def queue():
+        return QueueStore(
+            store.dsn,
+            store.group_id,
+            message_rate_interval_seconds=5,
+            message_rate_sustained_interval_seconds=60,
+        )
+
+    limited = queue()
+    with patch("src.vkbot.queue.time.time", return_value=100) as clock:
+        for i in range(1, 8):
+            clock.return_value = 100 + i * 5
+            await limited.ingest([record(limited, cmid=i)])
+            job = await limited.claim("bot_inbox")
+            assert job["peer_id"] == 10
+            await limited.plan(job, [])
+
+        # A fresh queue instance keeps the existing account's sustained budget.
+        limited = queue()
+        clock.return_value = 140
+        await limited.ingest([record(limited, cmid=8), record(limited, peer=20)])
+        clock.return_value = 144
+        other = await limited.claim("bot_inbox")
+        assert other["peer_id"] == 20
+        await limited.plan(other, [])
+        assert await limited.claim("bot_inbox") is None
+
+        clock.return_value = 195
+        job = await limited.claim("bot_inbox")
+        assert job["peer_id"] == 10
+        assert job["payload"]["_message_sustained_delayed"] is True
+        assert job["payload"]["message"]["id"] == 8
+
+
+@pytest.mark.asyncio
 async def test_message_budget_survives_restart_without_charging_retries(store):
     from unittest.mock import patch
 
@@ -523,9 +561,41 @@ async def test_pending_hint_prevents_duplicates_even_after_notice_interval(store
 
 
 @pytest.mark.asyncio
+async def test_automatic_subscription_prompt_has_its_own_repeat_interval(store):
+    from unittest.mock import patch
+
+    limited = QueueStore(store.dsn, store.group_id, hint_interval_seconds=15)
+    automatic = {"method": "send", "params": {"message": "Подпишитесь"}, "hint": "subscription_prompt"}
+    explicit = {**automatic, "hint": True}
+
+    with patch("src.vkbot.queue.time.time", return_value=100) as clock:
+        await limited.ingest([record(limited)])
+        await limited.plan(await limited.claim("bot_inbox"), [automatic])
+        await limited.finish(await limited.claim("bot_outbox"))
+
+        clock.return_value = 120
+        await limited.ingest([record(limited, cmid=2)])
+        await limited.plan(await limited.claim("bot_inbox"), [automatic])
+        assert await limited.claim("bot_outbox") is None
+
+        await limited.ingest([record(limited, cmid=3)])
+        await limited.plan(await limited.claim("bot_inbox"), [explicit])
+        await limited.finish(await limited.claim("bot_outbox"))
+
+        clock.return_value = 180
+        await limited.ingest([record(limited, cmid=4)])
+        await limited.plan(await limited.claim("bot_inbox"), [automatic])
+        assert await limited.claim("bot_outbox") is not None
+
+
+@pytest.mark.asyncio
 async def test_cancelled_subscription_hint_does_not_suppress_first_delivery(store):
     limited = QueueStore(store.dsn, store.group_id, max_pending_messages_per_peer=1, hint_interval_seconds=15)
-    hint = {"method": "send", "params": {"message": "Пожалуйста, подпишитесь на группу"}, "hint": True}
+    hint = {
+        "method": "send",
+        "params": {"message": "Пожалуйста, подпишитесь на группу"},
+        "hint": "subscription_prompt",
+    }
     await limited.ingest([record(limited)])
     await limited.plan(await limited.claim("bot_inbox"), [hint])
     await limited.ingest([record(limited, cmid=2)])

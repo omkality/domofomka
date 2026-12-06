@@ -33,6 +33,7 @@ class VKBotSettings(BaseSettings):
     outbox_peer_min_interval_seconds: float = Field(default=2, gt=0)
     message_rate_interval_seconds: float = Field(default=5, ge=0, le=60)
     message_rate_burst: int = Field(default=2, ge=1, le=10)
+    message_rate_sustained_interval_seconds: float = Field(default=60, ge=0, le=300)
     message_hint_interval_seconds: float = Field(default=15, ge=0, le=300)
     vk_negative_membership_ttl_seconds: float = Field(default=20, ge=0, le=120)
     geo_retry_delay_seconds: float = Field(default=60, gt=0)

@@ -4,7 +4,7 @@ views {
     title 'Запрос: приём, поиск и подготовка ответа'
     description 'Ветви показывают разные исходы одного запроса; они не выполняются одновременно.'
     user -> vk 'Отправляет текст, геометку или нажатие'
-    vk -> domofomka.bot.collector 'Long Poll передаёт событие'
+    vk -> domofomka.bot.collector 'Long Poll передаёт событие с отдельным бюджетом опроса'
     alt {
       when 'Событие уже сохранено' {
         domofomka.bot.collector -> domofomka.postgres.queue.inbox 'Уникальный event_key исключает повторную обработку'
@@ -24,7 +24,7 @@ views {
         opt 'Новое сообщение, кроме команды «Начать»' {
           domofomka.bot.planner -> vk 'Проверяет подписку с коротким кешем повторных отказов'
           opt 'Нет подписки' {
-            domofomka.bot.planner -> domofomka.bot.presentation 'Готовит приглашение подписаться, без поиска' {
+            domofomka.bot.planner -> domofomka.bot.presentation 'Готовит приглашение подписаться с ограничением повторов' {
               notes 'Дальнейшие ветви поиска выполняются только для допущенного запроса.'
             }
           }

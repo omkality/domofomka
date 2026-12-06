@@ -331,6 +331,7 @@ async def refresh(conn: Any, group: int, inbox: int) -> None:
     state = {
         "queue_disposition": disposition,
         "message_rate_delayed": bool(row["payload"].get("_message_rate_delayed")),
+        "message_sustained_delayed": bool(row["payload"].get("_message_sustained_delayed")),
         "hint_suppressed": bool(row["payload"].get("_hint_suppressed")),
         "automatic_code": bool(row["payload"].get("_automatic_code")),
         "inbox_status": row["status"],

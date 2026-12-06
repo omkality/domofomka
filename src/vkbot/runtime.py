@@ -54,11 +54,13 @@ class Runtime:
             reply_interval_seconds=getattr(settings, "outbox_peer_min_interval_seconds", 2),
             message_rate_interval_seconds=getattr(settings, "message_rate_interval_seconds", 5),
             message_rate_burst=getattr(settings, "message_rate_burst", 2),
+            message_rate_sustained_interval_seconds=getattr(settings, "message_rate_sustained_interval_seconds", 60),
             hint_interval_seconds=getattr(settings, "message_hint_interval_seconds", 15),
             muted_peers=getattr(settings, "incident_muted_peers", frozenset()),
         )
         self.store.environment = settings.app_environment
         self.gate = RateGate(settings.vk_min_interval_seconds)
+        self.longpoll_gate = RateGate(settings.vk_min_interval_seconds)
 
     def verify_token(self) -> None:
         # The token must be authorized for the configured community before any
@@ -169,7 +171,9 @@ class Runtime:
                 session.close()
                 raise
             poll.session.close()
-            poll.session = RateSession(self.gate, longpoll=True)
+            # Only a_check uses this budget. The SDK still obtains and
+            # refreshes the Long Poll key through the shared method budget.
+            poll.session = RateSession(self.longpoll_gate, longpoll=True)
             return poll
 
         poll = await call_vk(create)

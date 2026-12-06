@@ -341,6 +341,30 @@ async def test_history_commits_pages_and_preserves_replies_across_pages(settings
 
 
 @pytest.mark.asyncio
+async def test_longpoll_events_have_a_separate_budget_from_key_refresh(settings, monkeypatch):
+    settings.queue_database_url = "postgresql://test@localhost/test"
+    settings.vk_min_interval_seconds = 0.4
+    runtime = Runtime(settings)
+    runtime.store = queue_mock(group_id=223949627)
+    runtime.store.get_state.return_value = "saved"
+    issue_key = MagicMock(return_value={"key": "test-key", "server": "https://lp.vk.com/test", "ts": "new"})
+    monkeypatch.setattr("src.vkbot.http.VkApi.method", issue_key)
+
+    poll = await runtime._longpoll()
+    try:
+        assert poll.ts == "saved"
+        assert poll.session.gate is runtime.longpoll_gate
+        assert poll.vk.http.gate is runtime.gate
+        assert poll.session.gate is not poll.vk.http.gate
+        assert poll.session.gate.interval == poll.vk.http.gate.interval == 0.4
+        poll.update_longpoll_server(update_ts=False)
+        assert issue_key.call_count == 2
+        assert poll.ts == "saved"
+    finally:
+        poll.session.close()
+
+
+@pytest.mark.asyncio
 async def test_longpoll_writes_cursor_after_all_chunks(settings: SimpleNamespace) -> None:
     import asyncio
 
@@ -604,7 +628,7 @@ async def test_subscription_invitation_is_a_hint_and_membership_is_checked_again
     }
     await processor.plan(job)
     hint = processor.store.plan.call_args.args[1][0]
-    assert hint["hint"] is True
+    assert hint["hint"] == "subscription_prompt"
     assert "подпишитесь" in hint["params"]["message"]
     assert json.loads(hint["params"]["keyboard"])["buttons"][0][0]["action"]["label"] == "Проверить подписку"
     processor.lookup.assert_not_called()

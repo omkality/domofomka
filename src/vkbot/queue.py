@@ -20,6 +20,10 @@ from src.infrastructure.database.schema import require_schema_async
 from src.infrastructure.network import network_settings
 from src.infrastructure.telemetry import active, measured
 
+SUBSCRIPTION_PROMPT_INTERVAL_SECONDS = 60
+SUSTAINED_MESSAGE_BURST = 6
+QUEUE_CONTENTION_SECONDS = 3
+
 
 def event_record(group_id: int, kind: str, obj: dict, now: float | None = None) -> dict:
     """Проверить событие VK и построить устойчивый ключ дедупликации сообщества."""
@@ -66,13 +70,20 @@ class QueueStore:
         reply_interval_seconds: float = 0,
         message_rate_interval_seconds: float = 0,
         message_rate_burst: int = 2,
+        message_rate_sustained_interval_seconds: float = 0,
         hint_interval_seconds: float = 0,
         muted_peers: frozenset[int] = frozenset(),
     ) -> None:
         """Задать сообщество, аренду заданий и отдельные лимиты пользователя."""
         if (
             (max_pending_messages_per_peer is not None and max_pending_messages_per_peer < 1)
-            or min(reply_interval_seconds, message_rate_interval_seconds, hint_interval_seconds) < 0
+            or min(
+                reply_interval_seconds,
+                message_rate_interval_seconds,
+                message_rate_sustained_interval_seconds,
+                hint_interval_seconds,
+            )
+            < 0
             or message_rate_burst < 1
         ):
             raise ValueError("Invalid per-user queue limits")
@@ -87,6 +98,7 @@ class QueueStore:
         self.reply_interval_seconds = reply_interval_seconds
         self.message_rate_interval_seconds = message_rate_interval_seconds
         self.message_rate_burst = message_rate_burst
+        self.message_rate_sustained_interval_seconds = message_rate_sustained_interval_seconds
         self.hint_interval_seconds = hint_interval_seconds
         self._database_slots = asyncio.Semaphore(network_settings.queue_db_max_concurrent)
 
@@ -288,6 +300,24 @@ class QueueStore:
         ).fetchone()
         return float(row["value"]) if row else 0
 
+    async def _other_peer_waiting(self, conn: psycopg.AsyncConnection[DictRow], peer: int, now: float) -> bool:
+        """Проверить, ждёт ли другой диалог больше обычного времени ответа."""
+        cutoff = now - QUEUE_CONTENTION_SECONDS
+        result = await (
+            await conn.execute(
+                r"""
+                SELECT EXISTS (
+                  SELECT 1 FROM bot_inbox
+                  WHERE group_id = %s AND status = 'pending'
+                    AND next_at <= %s AND created_at <= %s
+                    AND peer_id <> %s AND peer_id <> ALL (%s::bigint[])
+                ) AS waiting
+                """,
+                (self.group_id, cutoff, cutoff, peer, list(self.muted_peers)),
+            )
+        ).fetchone()
+        return result["waiting"]
+
     async def _claim_message_budget(self, conn: psycopg.AsyncConnection[DictRow], row: dict, now: float) -> bool:
         """До внешних вызовов; очередь сериализует бюджет отдельно для каждого peer."""
         name = f"message_rate:{row['peer_id']}"
@@ -311,11 +341,26 @@ class QueueStore:
             self.message_rate_burst,
             state.get("tokens", self.message_rate_burst) + (timestamp - previous) / self.message_rate_interval_seconds,
         )
-        limited = tokens + 1e-9 < 1
+        delay = (1 - tokens) * self.message_rate_interval_seconds if tokens + 1e-9 < 1 else 0.0
+        sustained_interval = self.message_rate_sustained_interval_seconds
+        updated = {"tokens": tokens, "updated_at": timestamp}
+        sustained_tokens = float(SUSTAINED_MESSAGE_BURST)
+        sustained_delayed = False
+        if sustained_interval:
+            sustained_tokens = min(
+                SUSTAINED_MESSAGE_BURST,
+                state.get("sustained_tokens", SUSTAINED_MESSAGE_BURST) + (timestamp - previous) / sustained_interval,
+            )
+            if sustained_tokens + 1e-9 < 1 and await self._other_peer_waiting(conn, row["peer_id"], now):
+                sustained_delay = (1 - sustained_tokens) * sustained_interval
+                sustained_delayed = sustained_delay > delay
+                delay = max(delay, sustained_delay)
+            updated["sustained_tokens"] = sustained_tokens
+        limited = delay > 0
         if limited or state.get("delayed") or row["payload"].get("_message_rate_delayed"):
             if limited:
                 # Keep the trailing-request intent even when queue compaction removes its old row.
-                await self._state(conn, name, {"tokens": tokens, "updated_at": timestamp, "delayed": True})
+                await self._state(conn, name, dict(updated, delayed=True))
             latest = (
                 await (
                     await conn.execute(
@@ -368,25 +413,34 @@ class QueueStore:
             for cancelled_row in cancelled:
                 await self._observe(conn, cancelled_row["id"])
             if limited or latest != row["id"]:
-                eligible = timestamp + (1 - tokens) * self.message_rate_interval_seconds if limited else now
+                eligible = timestamp + delay if limited else now
+                flags = {"_message_rate_delayed": True}
+                if sustained_delayed:
+                    flags["_message_sustained_delayed"] = True
                 await conn.execute(
                     r"""
                     UPDATE bot_inbox
                     SET
                       next_at = %s,
-                      payload = jsonb_set(payload, '{_message_rate_delayed}', 'true')
+                      payload = payload || %s
                     WHERE
                       id = %s
                     """,
-                    (eligible, latest),
+                    (eligible, Jsonb(flags), latest),
                 )
                 return False
-        await self._state(conn, name, {"tokens": max(0, tokens - 1), "updated_at": timestamp})
+        updated["tokens"] = max(0, tokens - 1)
+        if sustained_interval:
+            updated["sustained_tokens"] = max(0, sustained_tokens - 1)
+        await self._state(conn, name, updated)
         return True
 
     async def _allow_hint(self, conn: psycopg.AsyncConnection[DictRow], job: dict, index: int, effect: dict) -> bool:
         """Проверить, не повторяет ли подсказка уже ожидающую или недавнюю отправку."""
         name = f"message_hint:{job['peer_id']}"
+        interval = self.hint_interval_seconds
+        if effect["hint"] == "subscription_prompt":
+            interval = max(interval, SUBSCRIPTION_PROMPT_INTERVAL_SECONDS)
         signature = hashlib.sha256(effect["params"]["message"].encode()).hexdigest()
         saved = await (
             await conn.execute(
@@ -424,10 +478,7 @@ class QueueStore:
             ).fetchone()
             if previous and (
                 previous["status"] in {"pending", "processing"}
-                or (
-                    previous["status"] == "done"
-                    and time.time() < (previous["completed_at"] or 0) + self.hint_interval_seconds
-                )
+                or (previous["status"] == "done" and time.time() < (previous["completed_at"] or 0) + interval)
             ):
                 await conn.execute(
                     r"""
