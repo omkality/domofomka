@@ -407,14 +407,17 @@ class QueueStore:
                 await conn.execute(
                     r"""
                 SELECT
-                  status,
-                  completed_at
+                  o.status,
+                  o.completed_at
                 FROM
-                  bot_outbox
+                  bot_outbox AS o
+                INNER JOIN
+                  bot_inbox AS i ON i.id = o.inbox_id AND i.group_id = o.group_id
                 WHERE
-                  inbox_id = %s
-                  AND effect_index = %s
-                  AND group_id = %s
+                  o.inbox_id = %s
+                  AND o.effect_index = %s
+                  AND o.group_id = %s
+                  AND NOT (i.payload ? '_queue_disposition')
                 """,
                     (state["inbox_id"], state["effect_index"], self.group_id),
                 )

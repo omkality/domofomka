@@ -594,6 +594,25 @@ async def test_access_error_marker_does_not_disable_text_retries(processor):
 
 
 @pytest.mark.asyncio
+async def test_subscription_invitation_is_a_hint_and_membership_is_checked_again(processor):
+    processor.vk.groups.isMember.side_effect = [0, 1]
+    processor.lookup = AsyncMock(return_value={"status": "not_found"})
+    job = {
+        "kind": "message_new",
+        "peer_id": 100,
+        "payload": {"message": {"id": 42, "text": "address"}},
+    }
+    await processor.plan(job)
+    hint = processor.store.plan.call_args.args[1][0]
+    assert hint["hint"] is True
+    assert "подпишитесь" in hint["params"]["message"]
+    processor.lookup.assert_not_called()
+    await processor.plan(job)
+    assert processor.vk.groups.isMember.call_count == 2
+    processor.lookup.assert_awaited_once()
+
+
+@pytest.mark.asyncio
 async def test_text_lookup_failure_keeps_durable_retry_behavior(processor: Processor) -> None:
     processor.lookup = AsyncMock(side_effect=LookupUnavailable())
     with pytest.raises(LookupUnavailable):

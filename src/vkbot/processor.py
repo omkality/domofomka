@@ -144,6 +144,7 @@ class Processor:
                 {
                     "method": "send",
                     "params": dict(base, message="Пожалуйста, подпишитесь на группу", keyboard=get_location_keyboard()),
+                    "hint": True,
                 }
             )
         else:

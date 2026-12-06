@@ -523,6 +523,18 @@ async def test_pending_hint_prevents_duplicates_even_after_notice_interval(store
 
 
 @pytest.mark.asyncio
+async def test_cancelled_subscription_hint_does_not_suppress_first_delivery(store):
+    limited = QueueStore(store.dsn, store.group_id, max_pending_messages_per_peer=1, hint_interval_seconds=15)
+    hint = {"method": "send", "params": {"message": "Пожалуйста, подпишитесь на группу"}, "hint": True}
+    await limited.ingest([record(limited)])
+    await limited.plan(await limited.claim("bot_inbox"), [hint])
+    await limited.ingest([record(limited, cmid=2)])
+    job = await limited.claim("bot_inbox")
+    await limited.plan(job, [hint])
+    assert (await limited.claim("bot_outbox"))["inbox_id"] == job["id"]
+
+
+@pytest.mark.asyncio
 async def test_retention_removes_only_inactive_expired_message_gates(store):
     from psycopg.types.json import Jsonb
 
