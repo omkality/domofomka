@@ -34,6 +34,7 @@ class VKBotSettings(BaseSettings):
     message_rate_interval_seconds: float = Field(default=5, ge=0, le=60)
     message_rate_burst: int = Field(default=2, ge=1, le=10)
     message_hint_interval_seconds: float = Field(default=15, ge=0, le=300)
+    vk_negative_membership_ttl_seconds: float = Field(default=20, ge=0, le=120)
     geo_retry_delay_seconds: float = Field(default=60, gt=0)
     geo_retry_max_age_seconds: float = Field(default=1800, gt=0)
     queue_retention_days: int = Field(default=180, ge=1)

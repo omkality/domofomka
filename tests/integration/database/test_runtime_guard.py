@@ -8,7 +8,6 @@ from unittest.mock import AsyncMock
 import psycopg
 import pytest
 
-from src.vkbot.http import RateGate
 from src.vkbot.runtime import Runtime
 
 
@@ -29,10 +28,7 @@ async def test_runtime_guard_excludes_second_instance_and_releases_on_cancellati
 
     runtime = object.__new__(Runtime)
     runtime.store = store
-    runtime.settings = SimpleNamespace(
-        queue_workers=1, queue_guard_interval_seconds=0.01, vk_group_id=str(store.group_id), vk_group_token="test-token"
-    )
-    runtime.gate = RateGate(0)
+    runtime.settings = SimpleNamespace(queue_workers=1, queue_guard_interval_seconds=0.01)
     monkeypatch.setattr(store, "open_guard", tracked)
     monkeypatch.setattr(store, "initialize", AsyncMock())
     runtime.verify_token = lambda: None

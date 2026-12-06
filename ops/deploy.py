@@ -59,7 +59,8 @@ WITH recent AS MATERIALIZED (
     SELECT s.request_id, s.stage, s.started_at, s.duration_ms, s.status
     FROM recent r JOIN request_spans s ON s.request_id = r.id
     WHERE s.stage IN ('api.lookup', 'inbox.process', 'outbox.deliver',
-                      'vk.rate_limit_wait', 'network.retry_wait', 'vk.membership_batch')
+                      'vk.rate_limit_wait', 'network.retry_wait', 'vk.membership_batch',
+                      'vk.membership_negative_cache', 'vk.membership_refresh_limited')
 ), delays AS (
     SELECT 'vk_event_to_inbox' AS stage, extract(epoch FROM received_at - occurred_at) * 1000 AS ms
     FROM recent WHERE occurred_at IS NOT NULL
@@ -85,6 +86,45 @@ SELECT stage, count(*) AS samples,
        round(percentile_cont(0.5) WITHIN GROUP (ORDER BY greatest(0, ms))) AS p50_ms,
        round(percentile_cont(0.95) WITHIN GROUP (ORDER BY greatest(0, ms))) AS p95_ms
 FROM delays WHERE ms IS NOT NULL GROUP BY stage ORDER BY stage;
+
+\echo Search demand and concentration
+WITH recent AS MATERIALIZED (
+    SELECT id, user_key, received_at, outcome ->> 'decision' AS decision
+    FROM request_log
+    WHERE group_id = :group_id AND updated_at >= now() - make_interval(secs => :window_seconds)
+      AND received_at >= now() - make_interval(secs => :window_seconds)
+      AND event_type IN ('message_new', 'geo_retry')
+    ORDER BY updated_at DESC
+    LIMIT 2000
+), activity AS MATERIALIZED (
+    SELECT r.id, r.user_key, r.decision,
+           count(*) FILTER (WHERE s.stage = 'api.lookup') AS lookup_calls,
+           count(sr.span_id) AS search_runs,
+           extract(epoch FROM (
+               min(s.started_at) FILTER (WHERE s.stage = 'inbox.process')
+               - r.received_at
+           )) * 1000 AS inbox_wait_ms
+    FROM recent r LEFT JOIN request_spans s ON s.request_id = r.id
+    LEFT JOIN search_runs sr ON sr.span_id = s.id
+    GROUP BY r.id, r.user_key, r.decision, r.received_at
+), peers AS (
+    SELECT user_key, count(*) FILTER (WHERE lookup_calls > 0) AS searched_jobs
+    FROM activity GROUP BY user_key
+)
+SELECT 'address_jobs_observed' AS metric, count(*) AS value FROM activity
+UNION ALL SELECT 'jobs_with_lookup', count(*) FROM activity WHERE lookup_calls > 0
+UNION ALL SELECT 'actual_search_runs', coalesce(sum(search_runs), 0) FROM activity
+UNION ALL SELECT 'peers_with_lookup', count(*) FROM peers WHERE searched_jobs > 0
+UNION ALL SELECT 'p95_lookup_jobs_per_searching_peer',
+    round(percentile_cont(0.95) WITHIN GROUP (ORDER BY searched_jobs))
+    FROM peers WHERE searched_jobs > 0
+UNION ALL SELECT 'max_lookup_jobs_per_peer', max(searched_jobs) FROM peers
+UNION ALL SELECT 'p95_inbox_wait_ms_for_lookup',
+    round(percentile_cont(0.95) WITHIN GROUP (ORDER BY greatest(0, inbox_wait_ms)))
+    FROM activity WHERE lookup_calls > 0 AND inbox_wait_ms IS NOT NULL
+UNION ALL SELECT 'jobs_asked_to_subscribe', count(*) FROM activity WHERE decision = 'subscription_required'
+UNION ALL SELECT 'jobs_skipped_by_subscription_guard', count(*) FROM activity
+    WHERE decision = 'subscription_recently_rejected';
 
 \echo Recent recorded VK attempts
 WITH recent AS MATERIALIZED (
