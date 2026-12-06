@@ -73,6 +73,7 @@ class QueueStore:
         message_rate_sustained_interval_seconds: float = 0,
         hint_interval_seconds: float = 0,
         muted_peers: frozenset[int] = frozenset(),
+        overload_wait_seconds: float = 0,
     ) -> None:
         """Задать сообщество, аренду заданий и отдельные лимиты пользователя."""
         if (
@@ -82,6 +83,7 @@ class QueueStore:
                 message_rate_interval_seconds,
                 message_rate_sustained_interval_seconds,
                 hint_interval_seconds,
+                overload_wait_seconds,
             )
             < 0
             or message_rate_burst < 1
@@ -100,6 +102,11 @@ class QueueStore:
         self.message_rate_burst = message_rate_burst
         self.message_rate_sustained_interval_seconds = message_rate_sustained_interval_seconds
         self.hint_interval_seconds = hint_interval_seconds
+        self.overload_wait_seconds = overload_wait_seconds
+        self._overload_before: float | None = None
+        self._overload_until = 0.0
+        self._priority_retry_at = 0.0
+        self._returning_turn = {"bot_inbox": True, "bot_outbox": True}
         self._database_slots = asyncio.Semaphore(network_settings.queue_db_max_concurrent)
 
     async def _queue_lock(self, conn: psycopg.AsyncConnection[DictRow]) -> None:
@@ -670,6 +677,60 @@ class QueueStore:
             (self.group_id, name, Jsonb(value)),
         )
 
+    async def _insert_inbox(self, conn: psycopg.AsyncConnection[DictRow], records: list[dict]) -> list[dict]:
+        """Вставить порцию в исходном порядке, пропустив уже обработанные ключи."""
+        if not records:
+            return []
+        rows = await (
+            await conn.execute(
+                r"""
+                INSERT INTO bot_inbox (
+                  group_id, event_key, peer_id, kind, payload, occurred_at, created_at, status
+                )
+                SELECT %s, event.event_key, event.peer_id, event.kind, event.payload,
+                       event.occurred_at, event.created_at, event.status
+                FROM jsonb_array_elements(%s) WITH ORDINALITY AS entry(value, position)
+                CROSS JOIN LATERAL jsonb_to_record(entry.value) AS event(
+                  event_key text, peer_id bigint, kind text, payload jsonb,
+                  occurred_at double precision, created_at double precision, status text
+                )
+                WHERE NOT EXISTS (
+                  SELECT 1 FROM bot_receipts
+                  WHERE group_id = %s AND event_key = event.event_key
+                )
+                ORDER BY entry.position
+                ON CONFLICT (group_id, event_key) DO NOTHING
+                RETURNING id, peer_id, kind, payload, occurred_at, created_at, status
+                """,
+                (self.group_id, Jsonb([{"status": "pending", **record} for record in records]), self.group_id),
+            )
+        ).fetchall()
+        return sorted(rows, key=lambda row: row["id"])
+
+    async def _trim_incoming(self, conn: psycopg.AsyncConnection[DictRow], peers: list[int]) -> None:
+        """Проверить хвост порции только для диалогов с несколькими ожидающими строками."""
+        if self.max_pending_messages_per_peer is None:
+            return
+        if len(peers) > 1:
+            waiting = await (
+                await conn.execute(
+                    r"""
+                    SELECT peer_id FROM (
+                      SELECT peer_id FROM bot_inbox
+                      WHERE group_id = %s AND peer_id = ANY(%s) AND kind = 'message_new' AND status = 'pending'
+                      UNION ALL
+                      SELECT peer_id FROM bot_outbox
+                      WHERE group_id = %s AND peer_id = ANY(%s) AND status = 'pending'
+                    ) AS pending
+                    GROUP BY peer_id HAVING count(*) > 1
+                    """,
+                    (self.group_id, peers, self.group_id, peers),
+                )
+            ).fetchall()
+            peers = [row["peer_id"] for row in waiting]
+        for peer in sorted(peers):
+            await self._trim_pending(conn, peer)
+
     async def ingest(
         self,
         records: list[dict],
@@ -679,65 +740,28 @@ class QueueStore:
         ack_interval: float = 1,
     ) -> int:
         """Атомарно сохранить новые события, квитанции подавления и курсор Long Poll."""
-        added = 0
+        accepted = []
+        muted_keys = []
+        for record in records:
+            assert record["group_id"] == self.group_id
+            if record["peer_id"] in self.muted_peers:
+                muted_keys.append(record["event_key"])
+            else:
+                accepted.append(record)
+
         async with self.connect() as conn:
             # Serializes receipt compaction with both collector and history replay.
             await self._queue_lock(conn)
-            peers = set()
-            muted_keys = []
-            for record in records:
-                assert record["group_id"] == self.group_id
-                if record["peer_id"] in self.muted_peers:
-                    muted_keys.append(record["event_key"])
-                    continue
-                if await (
-                    await conn.execute(
-                        r"""
-                    SELECT
-                      1
-                    FROM
-                      bot_receipts
-                    WHERE
-                      group_id = %s AND event_key = %s
-                    """,
-                        (self.group_id, record["event_key"]),
-                    )
-                ).fetchone():
-                    continue
-                row = await (
-                    await conn.execute(
-                        r"""
-                    INSERT INTO bot_inbox (
-                      group_id,
-                      event_key,
-                      peer_id,
-                      kind,
-                      payload,
-                      occurred_at,
-                      created_at,
-                      status
-                    )
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s) ON CONFLICT (
-                      group_id, event_key
-                    ) DO NOTHING RETURNING id
-                    """,
-                        (
-                            self.group_id,
-                            record["event_key"],
-                            record["peer_id"],
-                            record["kind"],
-                            Jsonb(record["payload"]),
-                            record["occurred_at"],
-                            record["created_at"],
-                            record.get("status", "pending"),
-                        ),
-                    )
-                ).fetchone()
-                if row and record["kind"] == "message_event":
+            rows = await self._insert_inbox(conn, accepted)
+            newest_by_peer = {}
+            pending_observations = []
+            other_observations = []
+            for row in rows:
+                if row["kind"] == "message_event":
                     try:
                         await self._register_callback(
                             conn,
-                            record,
+                            row,
                             row["id"],
                             callback_window,
                             notice_interval,
@@ -752,28 +776,9 @@ class QueueStore:
                             """,
                             (safe_error(exc), row["id"]),
                         )
-                added += bool(row)
-                if row and record["kind"] == "message_new":
-                    peers.add(record["peer_id"])
-                    await conn.execute(
-                        r"""
-                        UPDATE bot_inbox
-                        SET
-                          status = 'done',
-                          completed_at = %s
-                        WHERE
-                          group_id = %s
-                          AND peer_id = %s
-                          AND kind = 'geo_retry'
-                          AND status IN (
-                            'deferred',
-                            'failed'
-                          )
-                          AND id < %s
-                        """,
-                        (time.time(), self.group_id, record["peer_id"], row["id"]),
-                    )
-                if row and record.get("status") == "done":
+                if row["kind"] == "message_new":
+                    newest_by_peer[row["peer_id"]] = row["id"]
+                if row["status"] == "done":
                     await conn.execute(
                         r"""
                         UPDATE bot_inbox SET completed_at = %s
@@ -782,8 +787,31 @@ class QueueStore:
                         """,
                         (time.time(), row["id"]),
                     )
-                if row and self.telemetry:
-                    await self._observe(conn, row["id"])
+                if self.telemetry and not active():
+                    if row["kind"] == "message_new" and row["status"] == "pending":
+                        pending_observations.append(row)
+                    else:
+                        other_observations.append(row["id"])
+            if newest_by_peer:
+                await conn.execute(
+                    r"""
+                    UPDATE bot_inbox AS previous
+                    SET status = 'done', completed_at = %s
+                    FROM unnest(%s::bigint[], %s::bigint[]) AS latest(peer_id, id)
+                    WHERE previous.group_id = %s AND previous.peer_id = latest.peer_id
+                      AND previous.kind = 'geo_retry' AND previous.status IN ('deferred', 'failed')
+                      AND previous.id < latest.id
+                    """,
+                    (time.time(), list(newest_by_peer), list(newest_by_peer.values()), self.group_id),
+                )
+            for inbox_id in other_observations:
+                await self._observe(conn, inbox_id)
+            if pending_observations:
+                from src.vkbot.telemetry import register_incoming
+
+                if not await register_incoming(conn, self.group_id, pending_observations, self.environment):
+                    for row in pending_observations:
+                        await self._observe(conn, row["id"])
             if muted_keys:
                 await conn.execute(
                     r"""
@@ -792,11 +820,10 @@ class QueueStore:
                     """,
                     (self.group_id, muted_keys),
                 )
-            for peer in sorted(peers):
-                await self._trim_pending(conn, peer)
+            await self._trim_incoming(conn, list(newest_by_peer))
             if cursor is not None:
                 await self._state(conn, "longpoll_ts", str(cursor))
-        return added
+        return len(rows)
 
     async def _register_callback(
         self,
@@ -1016,6 +1043,77 @@ class QueueStore:
             raise ValueError("Invalid queue table")
         return table
 
+    async def _ready_job(
+        self,
+        conn: psycopg.AsyncConnection[DictRow],
+        table: str,
+        now: float,
+        returning_before: float | None = None,
+        returning: bool = True,
+    ) -> dict | None:
+        """Взять первое готовое задание, сохраняя порядок внутри диалога."""
+        return await (
+            await conn.execute(
+                rf"""
+                SELECT q.*
+                FROM {table} AS q
+                WHERE q.group_id = %s AND q.peer_id <> ALL (%s::bigint[])
+                  AND (
+                    (q.status IN ('pending', 'deferred') AND q.next_at <= %s)
+                    OR (q.status = 'processing' AND q.lease_until < %s)
+                  )
+                  AND NOT EXISTS (
+                    SELECT 1 FROM {table} AS older
+                    WHERE older.group_id = q.group_id AND older.peer_id = q.peer_id
+                      AND older.id < q.id AND older.status IN ('pending', 'processing')
+                  )
+                  AND (
+                    %s::double precision IS NULL OR (
+                      EXISTS (
+                        SELECT 1 FROM bot_message_context AS context
+                        WHERE context.group_id = q.group_id AND context.peer_id = q.peer_id
+                          AND context.updated_at < %s
+                      ) OR EXISTS (
+                        SELECT 1 FROM bot_state AS known
+                        WHERE known.group_id = q.group_id AND known.name = 'direct_answer:' || q.peer_id
+                          AND (known.value ->> 'first_at')::double precision < %s
+                      )
+                    ) = %s
+                  )
+                ORDER BY q.next_at, q.id
+                FOR UPDATE OF q SKIP LOCKED
+                LIMIT 1
+                """,
+                (
+                    self.group_id,
+                    list(self.muted_peers),
+                    now,
+                    now,
+                    returning_before,
+                    returning_before,
+                    returning_before,
+                    returning,
+                ),
+            )
+        ).fetchone()
+
+    def _overload_cutoff(self, table: str, oldest: dict | None, now: float) -> float | None:
+        """Обновить наблюдение по готовым задачам inbox для обеих очередей."""
+        if not self.overload_wait_seconds or now < self._priority_retry_at:
+            return None
+        if table == "bot_inbox":
+            if (
+                oldest
+                and now - max(oldest["created_at"], oldest["next_at"], oldest.get("lease_until") or 0)
+                >= self.overload_wait_seconds
+            ):
+                if self._overload_before is None or now >= self._overload_until:
+                    self._overload_before = now - self.overload_wait_seconds
+                self._overload_until = now + 2 * self.overload_wait_seconds
+            else:
+                self._overload_before = None
+        return self._overload_before if now < self._overload_until else None
+
     async def claim(self, table: str) -> dict | None:
         """Взять доступное задание с арендой и учётом порядка пользователя."""
         table = self._table(table)
@@ -1026,6 +1124,7 @@ class QueueStore:
                 self.max_pending_messages_per_peer is not None
                 or self.reply_interval_seconds
                 or self.message_rate_interval_seconds
+                or self.overload_wait_seconds
             ):
                 await self._queue_lock(conn)
             if table == "bot_inbox":
@@ -1067,43 +1166,21 @@ class QueueStore:
                     (json.dumps({"type": "GeoRetryExpired"}), self.group_id, now),
                 )
             while True:
-                row = await (
-                    await conn.execute(
-                        rf"""
-                    SELECT
-                      q.*
-                    FROM
-                      {table} AS q
-                    WHERE
-                      q.group_id = %s
-                      AND q.peer_id <> ALL (%s::bigint[])
-                      AND (
-                        (q.status IN ('pending', 'deferred') AND q.next_at <= %s)
-                        OR (q.status = 'processing' AND q.lease_until < %s)
-                      )
-                      AND NOT EXISTS (
-                        SELECT
-                          1
-                        FROM
-                          {table} AS older
-                        WHERE
-                          older.group_id = q.group_id
-                          AND older.peer_id = q.peer_id
-                          AND older.id < q.id
-                          AND older.status IN ('pending', 'processing')
-                      )
-                    ORDER BY
-                      q.next_at,
-                      q.id
-                    FOR UPDATE OF q SKIP LOCKED
-                    LIMIT
-                      1
-                    """,
-                        (self.group_id, list(self.muted_peers), now, now),
-                    )
-                ).fetchone()
+                row = await self._ready_job(conn, table, now)
+                cutoff = self._overload_cutoff(table, row, now)
                 if not row:
                     return None
+                if cutoff is not None:
+                    try:
+                        async with conn.transaction():
+                            preferred = await self._ready_job(conn, table, now, cutoff, self._returning_turn[table])
+                    except (psycopg.errors.QueryCanceled, psycopg.errors.LockNotAvailable):
+                        # The FIFO candidate remains locked outside the savepoint.
+                        self._overload_before = None
+                        self._priority_retry_at = time.time() + max(10, 2 * self.overload_wait_seconds)
+                        cutoff = None
+                    else:
+                        row = preferred or row
                 removed = await self._trim_pending(conn, row["peer_id"])
                 if row["id" if table == "bot_inbox" else "inbox_id"] in removed:
                     continue
@@ -1150,6 +1227,8 @@ class QueueStore:
                 (owner, now + self.lease_seconds, row["id"]),
             )
             row.update(owner=owner, attempts=row["attempts"] + 1)
+            if cutoff is not None:
+                self._returning_turn[table] = not self._returning_turn[table]
             return row
 
     async def renew(self, table: str, job: dict) -> bool:
@@ -1442,6 +1521,7 @@ class QueueStore:
                     """,
                     (self.group_id, job["peer_id"], cmid, Jsonb(result), time.time()),
                 )
+            completed_at = time.time()
             await conn.execute(
                 r"""
                 UPDATE bot_outbox
@@ -1454,11 +1534,30 @@ class QueueStore:
                 WHERE
                   id = %s
                 """,
-                (time.time(), job["id"]),
+                (completed_at, job["id"]),
             )
+            if self.overload_wait_seconds and context is None and job["method"] == "send":
+                await self._record_direct_answer(conn, job, completed_at)
             await self._callback_completed(conn, job["peer_id"], job["inbox_id"])
             await self._reserve_reply(conn, job["peer_id"], time.time())
             await self._observe(conn, job["inbox_id"])
+
+    async def _record_direct_answer(self, conn: psycopg.AsyncConnection[DictRow], job: dict, now: float) -> None:
+        """Учесть подтверждённый адресный ответ, у которого нет контекста кнопок."""
+        await conn.execute(
+            r"""
+            INSERT INTO bot_state (group_id, name, value)
+            SELECT o.group_id, %s, jsonb_build_object(
+              'first_at', %s::double precision, 'updated_at', %s::double precision
+            )
+            FROM bot_outbox AS o JOIN bot_inbox AS i ON i.id = o.inbox_id AND i.group_id = o.group_id
+            WHERE o.group_id = %s AND o.id = %s AND o.result <> 'null'::jsonb
+              AND i.payload @> '{"_automatic_code": true}'::jsonb
+            ON CONFLICT (group_id, name) DO UPDATE
+              SET value = bot_state.value || jsonb_build_object('updated_at', excluded.value -> 'updated_at')
+            """,
+            (f"direct_answer:{job['peer_id']}", now, now, self.group_id, job["id"]),
+        )
 
     async def _callback_completed(self, conn: psycopg.AsyncConnection[DictRow], peer: int, inbox_id: int) -> None:
         """Обновить состояние ограничения после завершения канонического нажатия."""

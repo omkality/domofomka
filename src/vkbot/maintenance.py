@@ -114,7 +114,7 @@ async def compact(store: QueueStore, retention_seconds: float, context_seconds: 
                 """,
                 (
                     store.group_id,
-                    [f"message_rate:{peer}", f"message_hint:{peer}"],
+                    [f"message_rate:{peer}", f"message_hint:{peer}", f"direct_answer:{peer}"],
                     now - context_seconds,
                     peer,
                     peer,

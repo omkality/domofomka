@@ -20,7 +20,9 @@ views {
         }
         domofomka.bot.policy -> domofomka.postgres.queue.state 'Проверяет бюджет отдельного пользователя'
         domofomka.bot.policy -> domofomka.postgres.queue.inbox 'Объединяет лишние неначатые запросы; откладывает частые'
-        domofomka.postgres.queue.inbox -> domofomka.bot.planner 'Выдаёт разрешённое задание с lease'
+        domofomka.postgres.queue.inbox -> domofomka.bot.planner 'Выдаёт разрешённое задание с lease' {
+          notes 'При долгом ожидании готовых заданий чередует диалоги с ранее доставленным ответом и без него.'
+        }
         opt 'Новое сообщение, кроме команды «Начать»' {
           domofomka.bot.planner -> vk 'Проверяет подписку с коротким кешем повторных отказов'
           opt 'Нет подписки' {
@@ -113,7 +115,7 @@ views {
     }
     loop 'Есть разрешённые к доставке действия' {
       domofomka.postgres.queue.outbox -> domofomka.bot.sender 'Выдаёт действие с lease; учитывает порядок и паузу peer_id' {
-        notes 'При паузе диалога назначает next_at и в том же вызове проверяет готовые задания других диалогов.'
+        notes 'При паузе диалога назначает next_at и в том же вызове проверяет готовые задания других диалогов. При перегрузке inbox чередует выдачу по тому же правилу.'
       }
       domofomka.bot.sender -> domofomka.postgres.queue.outbox 'Проверяет владение и актуальность отложенной геометки'
       alt {

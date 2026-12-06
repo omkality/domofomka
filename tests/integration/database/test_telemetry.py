@@ -267,7 +267,7 @@ async def test_postgres_keeps_attempts_partial_delivery_and_survives_queue_clean
 
 @pytest.mark.asyncio
 async def test_postgres_analytics_error_does_not_rollback_ingest(observed_store, monkeypatch):
-    monkeypatch.setattr(database, "refresh", MagicMock(side_effect=RuntimeError("analytics failed")))
+    monkeypatch.setattr(database, "make_room", MagicMock(side_effect=RuntimeError("analytics failed")))
     assert (await observed_store.ingest([incoming(observed_store)])) == 1
     assert (await observed_store.claim("bot_inbox")) is not None
 
