@@ -17,6 +17,7 @@ from src.infrastructure.telemetry import (
     span,
 )
 from src.vkbot.http import VK_RATE_LIMIT_CODES, RateGate, RateSession, VkApi, call_vk
+from src.vkbot.membership import MembershipBatch
 from src.vkbot.processor import Processor
 from src.vkbot.queue import QueueStore, event_record, retry_delay, safe_error
 from src.vkbot.recovery import Reconciler
@@ -91,14 +92,20 @@ class Runtime:
                 raise RuntimeError("Another runtime already owns this VK community")
             if self.store.muted_peers:
                 logger.warning("Incident peer mute active count=%d", len(self.store.muted_peers))
-            async with asyncio.TaskGroup() as tasks:
-                tasks.create_task(self._guard(guard))
-                tasks.create_task(self._collect())
-                tasks.create_task(self._reconcile())
-                tasks.create_task(self._maintenance())
-                for index in range(self.settings.queue_workers):
-                    tasks.create_task(self._worker("bot_inbox", index))
-                    tasks.create_task(self._worker("bot_outbox", index))
+            with RateSession(self.gate) as session:
+                vk = VkApi(token=self.settings.vk_group_token, api_version="5.199", session=session).get_api()
+                membership = MembershipBatch(vk.groups.isMember, self.settings.vk_group_id)
+                try:
+                    async with asyncio.TaskGroup() as tasks:
+                        tasks.create_task(self._guard(guard))
+                        tasks.create_task(self._collect())
+                        tasks.create_task(self._reconcile())
+                        tasks.create_task(self._maintenance())
+                        for index in range(self.settings.queue_workers):
+                            tasks.create_task(self._worker("bot_inbox", index, membership))
+                            tasks.create_task(self._worker("bot_outbox", index))
+                finally:
+                    await membership.close()
 
     async def _maintenance(self) -> None:
         """Периодически очищать допустимые записи и проверять состояние хранения."""
@@ -297,9 +304,9 @@ class Runtime:
             if not await self.store.renew(table, job):
                 return
 
-    async def _worker(self, table: str, index: int) -> None:
+    async def _worker(self, table: str, index: int, membership: MembershipBatch | None = None) -> None:
         """Обрабатывать разрешённые задания очереди, сохраняя исход попытки."""
-        processor = Processor(self.settings, self.store, self.gate)
+        processor = Processor(self.settings, self.store, self.gate, membership)
         try:
             while True:
                 try:

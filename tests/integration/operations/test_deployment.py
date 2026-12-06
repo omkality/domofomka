@@ -89,6 +89,23 @@ def test_latency_snapshot_cannot_request_catalog_maintenance():
         validate_manifest(dict(manifest(), latency_snapshot=True, catalog_layout="street-key-v1"), "dev")
 
 
+def test_latency_followup_runs_once_after_the_switch(tmp_path, monkeypatch):
+    deployment, _, candidate, _ = prepare(tmp_path)
+    (candidate / "release.json").write_text(json.dumps(dict(manifest(), latency_followup=True)))
+    calls = []
+    monkeypatch.setattr("ops.deploy.Deployment", lambda *_: deployment)
+    monkeypatch.setattr(deployment, "recover_pending", lambda: calls.append("recover"))
+    monkeypatch.setattr(deployment, "deploy", lambda release: calls.append(release))
+    monkeypatch.setattr(deployment, "report_latency", lambda window_seconds: calls.append(window_seconds))
+    monkeypatch.setattr("ops.deploy.time.sleep", lambda seconds: calls.append(f"wait:{seconds}"))
+    monkeypatch.setattr(
+        "sys.argv",
+        ["deploy.py", "deploy", "--root", str(tmp_path), "--environment", "dev", "--release", str(candidate)],
+    )
+    main()
+    assert calls == ["recover", candidate, "wait:45", 45]
+
+
 @pytest.mark.parametrize(("target", "layout"), [("prod", "street-key-v1"), ("dev", "arbitrary-sql")])
 def test_catalog_layout_request_is_dev_only_and_named(target, layout):
     with pytest.raises(ValueError, match="catalog layout"):

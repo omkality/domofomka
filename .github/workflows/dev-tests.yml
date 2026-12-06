@@ -19,6 +19,10 @@ on:
         description: Print aggregate queue and latency metrics without switching the application
         type: boolean
         default: false
+      latency_followup:
+        description: Sample live latency 45 seconds after a successful rollout
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
@@ -33,10 +37,15 @@ jobs:
           PROD_ENABLED: ${{ vars.PROD_DEPLOY_ENABLED }}
           OPTIMIZE_CATALOG: ${{ inputs.optimize_catalog }}
           LATENCY_SNAPSHOT: ${{ inputs.latency_snapshot }}
+          LATENCY_FOLLOWUP: ${{ inputs.latency_followup }}
         run: |
           if [ "$EVENT" = workflow_dispatch ]; then
             if [ "$OPTIMIZE_CATALOG" = true ]; then test "$TARGET" = dev; fi
             if [ "$LATENCY_SNAPSHOT" = true ]; then test "$OPTIMIZE_CATALOG" != true; fi
+            if [ "$LATENCY_FOLLOWUP" = true ]; then
+              test "$LATENCY_SNAPSHOT" != true
+              test "$OPTIMIZE_CATALOG" != true
+            fi
             if [ "$TARGET" = dev ]; then test "$REF" = refs/heads/dev;
             else test "$REF" = refs/heads/master && test "$PROD_ENABLED" = true; fi
           fi
@@ -222,6 +231,7 @@ jobs:
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           CATALOG_LAYOUT: ${{ github.event_name == 'workflow_dispatch' && inputs.optimize_catalog && 'street-key-v1' || '' }}
           LATENCY_SNAPSHOT: ${{ github.event_name == 'workflow_dispatch' && inputs.latency_snapshot && '1' || '' }}
+          LATENCY_FOLLOWUP: ${{ github.event_name == 'workflow_dispatch' && inputs.latency_followup && '1' || '' }}
         run: python tools/operations/ci_send.py
       - name: Record release manifest
         if: always()

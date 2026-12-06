@@ -32,7 +32,7 @@ model {
       description 'Один активный сборщик событий на сообщество. Обработчики и доставка отделены постоянной очередью.'
       collector = component 'Сбор событий' { description 'runtime.py: Long Poll; события и квитанции сохраняются порциями. Курсор ts записывается с последней порцией.' }
       history = component 'Сверка истории' { description 'recovery.py: постраничная идемпотентная запись с отдельной паузой между вызовами VK. История диалогов из списка подавления пропускается.' }
-      planner = component 'Планирование ответа' { description 'processor.py: запрос к HTTP API, выбор адреса и подъезда, подготовка эффектов без отправки.' }
+      planner = component 'Планирование ответа' { description 'processor.py: проверка подписки с пакетированием параллельных проверок, запрос к HTTP API и подготовка эффектов.' }
       presentation = component 'Текст и клавиатуры' { description 'presentation.py и keyboard.py: чистые функции; лимит кнопок, отмена, возврат к адресам.' }
       sender = component 'Доставка' { description 'Асинхронный processor.py deliver: постоянный random_id для send; повтор того же edit; async-транзакция завершения после подтверждения. Лимит соединений QueueStore задаёт QUEUE_DB_MAX_CONCURRENT.' }
       transport = component 'Транспорт VK' { description 'http.py: sync SDK vk-api / requests в потоках, общий RateGate, ограниченные сетевые повторы и маршрутизация. Код 6 передаётся планировщику для общей паузы и отложенной попытки. Отмена worker ждёт завершения начатого запроса SDK.' }

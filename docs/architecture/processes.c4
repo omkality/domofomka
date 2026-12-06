@@ -22,7 +22,7 @@ views {
         domofomka.bot.policy -> domofomka.postgres.queue.inbox 'Объединяет лишние неначатые запросы; откладывает частые'
         domofomka.postgres.queue.inbox -> domofomka.bot.planner 'Выдаёт разрешённое задание с lease'
         opt 'Новое сообщение, кроме команды «Начать»' {
-          domofomka.bot.planner -> vk 'Проверяет подписку на сообщество'
+          domofomka.bot.planner -> vk 'Проверяет подписку, объединяя параллельные запросы'
           opt 'Нет подписки' {
             domofomka.bot.planner -> domofomka.bot.presentation 'Готовит приглашение подписаться, без поиска' {
               notes 'Дальнейшие ветви поиска выполняются только для допущенного запроса.'

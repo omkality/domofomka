@@ -15,6 +15,7 @@ from src.vkbot.keyboard import (
     get_location_keyboard,
     serialize_inline_keyboard,
 )
+from src.vkbot.membership import MembershipBatch
 from src.vkbot.presentation import (
     ADDRESS_PAGE_SIZE,
     address_choices,
@@ -34,10 +35,13 @@ class LookupUnavailable(RuntimeError):
 class Processor:
     """Планировщик ответов и исполнитель сохранённых действий VK."""
 
-    def __init__(self, settings: Any, store: QueueStore, gate: RateGate) -> None:
+    def __init__(
+        self, settings: Any, store: QueueStore, gate: RateGate, membership: MembershipBatch | None = None
+    ) -> None:
         """Подключить очередь, VK-клиент и параметры планирования ответов."""
         self.settings = settings
         self.store = store
+        self.membership = membership
         self.vk = VkApi(token=settings.vk_group_token, api_version="5.199", session=RateSession(gate)).get_api()
         self.client = httpx.AsyncClient(
             verify=tls_context(), trust_env=False, limits=httpx.Limits(max_connections=1, max_keepalive_connections=1)
@@ -114,6 +118,12 @@ class Processor:
         else:
             raise ValueError("Unsupported inbox event")
 
+    async def _is_member(self, peer: int) -> bool:
+        """Проверить подписку, при наличии общего клиента присоединившись к пакету."""
+        if self.membership is not None:
+            return await self.membership.check(peer)
+        return bool(await call_vk(self.vk.groups.isMember, group_id=self.settings.vk_group_id, user_id=peer))
+
     async def _message(self, job: dict) -> None:
         """Подготовить ответ на входящее сообщение, не отправляя его в VK."""
         if job["kind"] == "geo_retry" and (await self.store.geo_retry_current(job)) is False:
@@ -138,7 +148,7 @@ class Processor:
                     ),
                 }
             )
-        elif not (await call_vk(self.vk.groups.isMember, group_id=self.settings.vk_group_id, user_id=peer)):
+        elif not (await self._is_member(peer)):
             note(decision="subscription_required")
             effects.append(
                 {
