@@ -66,12 +66,11 @@ title: "CI/CD"
 ## Настройка окружений
 
 Документация опубликована на [omkality.github.io/domofomka](https://omkality.github.io/domofomka/).
-Публикация использует environment `github-pages`, разрешающий только `dev`, и
-права `pages: write`/`id-token: write` только в задаче `pages`. Сборка получает
-`pages: read`, исходники — `contents: read`. Все Actions закреплены SHA.
-Публикация запускается только после успешной сборки документации на push `dev`;
-pull request и ручной выпуск приложения сайт не меняют. Проверки приложения
-и его развёртывание выполняются отдельными задачами и не нужны для раздачи статики.
+Публикация использует environment `github-pages`, который разрешает ветку `dev` и теги `v*`.
+Задачи публикации получают права `pages: write` и `id-token: write`. Сборка в **CI and deploy**
+получает `pages: read`, исходники доступны с `contents: read`. Все Actions закреплены SHA.
+На push в `dev` и по событиям GitHub Release сайт публикуется после успешной сборки.
+Pull request и ручной выпуск приложения сохраняют сборку документации как артефакт.
 
 В GitHub создаются `dev` (только ветка `dev`) и `prod` (только `master`).
 Для `prod` требуется подтверждение `omkality`, обход администратором отключён.
@@ -143,9 +142,10 @@ GHCR использует краткоживущий `GITHUB_TOKEN`: он пер
 
 Astro берёт тексты из `docs/src/content/docs` и схемы из `docs/architecture`.
 Например, `/database/` собирается из `database.mdx` и модели LikeC4.
-Push в `dev` пересобирает и публикует сайт. Публикация или изменение GitHub Release
-запускает отдельный **Refresh release documentation**, который обновляет только Pages,
-используя документацию ветки `dev`; VDS и приложения этот workflow не затрагивает.
+Чтобы выпущенная версия появилась на сайте, опубликуйте GitHub Release для её тега.
+Публикация, редактирование, снятие с публикации или удаление GitHub Release запускает
+**Refresh release documentation**. Тот же workflow можно запустить вручную.
+Он собирает документацию из `dev` и публикует её на GitHub Pages.
 
 Перед сборкой запрашиваются GitHub Releases: опубликованная версия берётся из
 `releases/latest`, история — из списка стабильных выпусков. Черновики и prerelease

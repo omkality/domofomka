@@ -57,6 +57,7 @@ class Runtime:
             message_rate_sustained_interval_seconds=getattr(settings, "message_rate_sustained_interval_seconds", 60),
             hint_interval_seconds=getattr(settings, "message_hint_interval_seconds", 15),
             muted_peers=getattr(settings, "incident_muted_peers", frozenset()),
+            overload_wait_seconds=getattr(settings, "queue_overload_wait_seconds", 0),
         )
         self.store.environment = settings.app_environment
         self.gate = RateGate(settings.vk_min_interval_seconds)

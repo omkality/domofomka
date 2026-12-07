@@ -45,6 +45,7 @@ class VKBotSettings(BaseSettings):
     queue_disk_free_min_bytes: int = Field(default=268435456, gt=0)
     queue_database_warn_bytes: int = Field(default=134217728, gt=0)
     queue_oldest_pending_warn_seconds: float = Field(default=120, gt=0)
+    queue_overload_wait_seconds: float = Field(default=5, ge=0)
     queue_poll_seconds: float = 1
     queue_lease_seconds: int = 120
     queue_retry_base_seconds: float = 5

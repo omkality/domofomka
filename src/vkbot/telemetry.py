@@ -66,37 +66,7 @@ async def storage_bytes(conn: Any) -> int:
     )["n"]
 
 
-async def register(conn: Any, group: int, inbox: int, environment: str) -> bool:
-    """Создать диагностическую запись для существующего входящего задания."""
-    if await (await conn.execute("SELECT 1 FROM request_log WHERE id=%s", (identity(group, inbox),))).fetchone():
-        return True
-    row = await (
-        await conn.execute(
-            r"""
-        SELECT
-          *
-        FROM
-          bot_inbox
-        WHERE
-          group_id = %s AND id = %s
-        """,
-            (group, inbox),
-        )
-    ).fetchone()
-    if not row:
-        return False
-    message = row["payload"].get("message", {})
-    text = message.get("text")
-    charge = 2048 + len((text or "")[: settings.telemetry_query_max_chars].encode())
-    if not (await make_room(conn, group, charge, identity(group, inbox))):
-        await dropped(conn, group)
-        return False
-    parent = row["payload"].get("_geo_source_id")
-    source = "internal" if row["kind"] == "geo_retry" else row["payload"].get("_event_source", "unknown")
-    # A deterministic pseudonym, not anonymisation. The database remains private.
-    user = hashlib.sha256(f"{group}:{row['peer_id']}".encode()).hexdigest()
-    await conn.execute(
-        r"""
+INSERT_REQUEST_LOG = r"""
         INSERT INTO request_log (
           id,
           group_id,
@@ -112,7 +82,8 @@ async def register(conn: Any, group: int, inbox: int, environment: str) -> bool:
           received_at,
           environment,
           app_revision,
-          recorded_bytes
+          recorded_bytes,
+          outcome
         )
         VALUES (
           %s,
@@ -129,29 +100,73 @@ async def register(conn: Any, group: int, inbox: int, environment: str) -> bool:
           to_timestamp(%s),
           %s,
           %s,
+          %s,
           %s
         ) ON CONFLICT (id
         ) DO NOTHING
-        """,
-        (
-            identity(group, inbox),
-            group,
-            inbox,
-            identity(group, parent) if parent else None,
-            user,
-            "geo" if message.get("geo") else row["kind"],
-            source,
-            text[: settings.telemetry_query_max_chars] if text else None,
-            hashlib.sha256(text.encode()).hexdigest() if text else None,
-            bool(text and len(text) > settings.telemetry_query_max_chars),
-            row["occurred_at"] if row["kind"] == "message_new" else None,
-            row["created_at"],
-            environment,
-            settings.app_revision,
-            charge,
-        ),
+        """
+
+
+def _registration(group: int, row: dict, environment: str, outcome: dict) -> tuple[int, tuple]:
+    """Подготовить одну запись и её вклад в бюджет диагностики."""
+    message = row["payload"].get("message", {})
+    text = message.get("text")
+    charge = 2048 + len((text or "")[: settings.telemetry_query_max_chars].encode())
+    parent = row["payload"].get("_geo_source_id")
+    source = "internal" if row["kind"] == "geo_retry" else row["payload"].get("_event_source", "unknown")
+    # A deterministic pseudonym, not anonymisation. The database remains private.
+    user = hashlib.sha256(f"{group}:{row['peer_id']}".encode()).hexdigest()
+    return charge, (
+        identity(group, row["id"]),
+        group,
+        row["id"],
+        identity(group, parent) if parent else None,
+        user,
+        "geo" if message.get("geo") else row["kind"],
+        source,
+        text[: settings.telemetry_query_max_chars] if text else None,
+        hashlib.sha256(text.encode()).hexdigest() if text else None,
+        bool(text and len(text) > settings.telemetry_query_max_chars),
+        row["occurred_at"] if row["kind"] == "message_new" else None,
+        row["created_at"],
+        environment,
+        settings.app_revision,
+        charge,
+        Jsonb(outcome),
     )
+
+
+async def register(conn: Any, group: int, inbox: int, environment: str) -> bool:
+    """Создать диагностическую запись для существующего входящего задания."""
+    if await (await conn.execute("SELECT 1 FROM request_log WHERE id=%s", (identity(group, inbox),))).fetchone():
+        return True
+    row = await (
+        await conn.execute("SELECT * FROM bot_inbox WHERE group_id = %s AND id = %s", (group, inbox))
+    ).fetchone()
+    if not row:
+        return False
+    charge, params = _registration(group, row, environment, {})
+    if not await make_room(conn, group, charge, identity(group, inbox)):
+        await dropped(conn, group)
+        return False
+    await conn.execute(INSERT_REQUEST_LOG, params)
     return True
+
+
+async def register_incoming(conn: Any, group: int, rows: list[dict], environment: str) -> bool:
+    """Зарегистрировать новые ожидающие сообщения с одной проверкой бюджета."""
+    fits = True
+
+    async def write() -> None:
+        nonlocal fits
+        entries = [_registration(group, row, environment, _inbox_outcome(row)) for row in rows]
+        fits = await make_room(conn, group, sum(charge for charge, _ in entries), evict=False)
+        if fits:
+            async with conn.cursor() as cursor:
+                await cursor.executemany(INSERT_REQUEST_LOG, [params for _, params in entries])
+
+    await guarded(conn, write)
+    return fits
 
 
 async def budget_used(conn: Any, group: int) -> int:
@@ -173,7 +188,9 @@ async def budget_used(conn: Any, group: int) -> int:
     )["n"]
 
 
-async def make_room(conn: Any, group: int, charge: int, exclude: uuid.UUID | None = None) -> bool:
+async def make_room(
+    conn: Any, group: int, charge: int, exclude: uuid.UUID | None = None, *, evict: bool = True
+) -> bool:
     """Освободить только необходимую часть старой диагностики завершённых задач."""
     await conn.execute(
         r"""
@@ -185,8 +202,8 @@ async def make_room(conn: Any, group: int, charge: int, exclude: uuid.UUID | Non
     if charge > settings.telemetry_max_storage_bytes:
         return False
     needed = (await budget_used(conn, group)) + charge - settings.telemetry_max_storage_bytes
-    if needed <= 0:
-        return True
+    if needed <= 0 or not evict:
+        return needed <= 0
     rows = await (
         await conn.execute(
             r"""
@@ -264,6 +281,32 @@ async def dropped(conn: Any, group: int) -> None:
     )
 
 
+def _inbox_outcome(row: dict) -> dict:
+    """Составить сводку входящей записи до учёта связанных действий."""
+    payload = row["payload"]
+    receipt = payload.get("_queue_receipt", {})
+    return {
+        "queue_disposition": payload.get("_queue_disposition"),
+        "message_rate_delayed": bool(payload.get("_message_rate_delayed")),
+        "message_sustained_delayed": bool(payload.get("_message_sustained_delayed")),
+        "hint_suppressed": bool(payload.get("_hint_suppressed")),
+        "automatic_code": bool(payload.get("_automatic_code")),
+        "inbox_status": row["status"],
+        "last_error": row.get("last_error"),
+        "completed_at": row.get("completed_at"),
+        "throttled": bool(receipt.get("throttled")),
+        "duplicate": bool(receipt.get("duplicate")),
+        "outbox_total": 0,
+        "outbox_done": 0,
+        "outbox_skipped": 0,
+        "outbox_failed": 0,
+        "last_delivery_at": None,
+        "processing_delay_ms": None,
+        "delivery_status": "no_delivery",
+        "effects": [],
+    }
+
+
 async def refresh(conn: Any, group: int, inbox: int) -> None:
     """Обновить диагностическую сводку по фактическому состоянию очереди."""
     row = await (
@@ -307,7 +350,6 @@ async def refresh(conn: Any, group: int, inbox: int) -> None:
             (group, inbox),
         )
     ).fetchall()
-    receipt = row["payload"].get("_queue_receipt", {})
     action = row["payload"].get("payload", {})
     if isinstance(action, str):
         action = json.loads(action)
@@ -325,44 +367,37 @@ async def refresh(conn: Any, group: int, inbox: int) -> None:
         )
     ).fetchone()
     skipped = (existing or {}).get("outcome", {}).get("skipped_outbox_ids", [])
-    disposition = row["payload"].get("_queue_disposition")
+    state = _inbox_outcome(row)
+    disposition = state["queue_disposition"]
     if disposition:
         skipped = [e["id"] for e in effects]
-    state = {
-        "queue_disposition": disposition,
-        "message_rate_delayed": bool(row["payload"].get("_message_rate_delayed")),
-        "message_sustained_delayed": bool(row["payload"].get("_message_sustained_delayed")),
-        "hint_suppressed": bool(row["payload"].get("_hint_suppressed")),
-        "automatic_code": bool(row["payload"].get("_automatic_code")),
-        "inbox_status": row["status"],
-        "last_error": row["last_error"],
-        "outbox_total": len(effects),
-        "outbox_done": sum(e["status"] == "done" and e["id"] not in skipped for e in effects),
-        "outbox_skipped": sum(e["id"] in skipped for e in effects),
-        "outbox_failed": sum(e["status"] == "failed" for e in effects),
-        "completed_at": row["completed_at"],
-        "last_delivery_at": max((e["completed_at"] or 0 for e in effects if e["id"] not in skipped), default=0) or None,
-        "throttled": bool(receipt.get("throttled")),
-        "duplicate": bool(receipt.get("duplicate")),
-        "processing_delay_ms": None,
-        "effects": [
-            {
-                "outbox_id": e["id"],
-                "method": e["method"],
-                "status": e["status"],
-                "role": (
-                    "code"
-                    if "entrance" in action or row["payload"].get("_automatic_code")
-                    else (
-                        "address_choices"
-                        if e["result_status"] == "ambiguous"
-                        else "entrance_buttons" if e["has_codes"] else "notice"
-                    )
-                ),
-            }
-            for e in effects[:100]
-        ],
-    }
+    state.update(
+        {
+            "outbox_total": len(effects),
+            "outbox_done": sum(e["status"] == "done" and e["id"] not in skipped for e in effects),
+            "outbox_skipped": sum(e["id"] in skipped for e in effects),
+            "outbox_failed": sum(e["status"] == "failed" for e in effects),
+            "last_delivery_at": max((e["completed_at"] or 0 for e in effects if e["id"] not in skipped), default=0)
+            or None,
+            "effects": [
+                {
+                    "outbox_id": e["id"],
+                    "method": e["method"],
+                    "status": e["status"],
+                    "role": (
+                        "code"
+                        if "entrance" in action or row["payload"].get("_automatic_code")
+                        else (
+                            "address_choices"
+                            if e["result_status"] == "ambiguous"
+                            else "entrance_buttons" if e["has_codes"] else "notice"
+                        )
+                    ),
+                }
+                for e in effects[:100]
+            ],
+        }
+    )
     child = await (
         await conn.execute(
             r"""
@@ -415,7 +450,7 @@ async def refresh(conn: Any, group: int, inbox: int) -> None:
             state["delivery_status"] = "accepted_with_skips" if state["outbox_done"] else "cancelled"
     if disposition:
         state["delivery_status"] = "cancelled"
-    if receipt.get("throttled"):
+    if state["throttled"]:
         await conn.execute(
             r"""
             UPDATE request_log SET telemetry_state = 'not_applicable'

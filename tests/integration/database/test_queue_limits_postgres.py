@@ -151,6 +151,76 @@ async def test_failed_batch_does_not_drop_previous_requests_or_advance_checkpoin
 
 
 @pytest.mark.asyncio
+async def test_overloaded_queue_alternates_returning_and_new_dialogues(store):
+    queue = QueueStore(store.dsn, store.group_id, overload_wait_seconds=5, max_pending_messages_per_peer=3)
+    now = time.time()
+    async with queue.connect() as conn:
+        await conn.execute(
+            """
+            INSERT INTO bot_message_context (group_id, peer_id, conversation_message_id, result, updated_at)
+            VALUES (%s, 71, 1, '{}', %s), (%s, 72, 1, '{}', %s)
+            """,
+            (queue.group_id, now - 60, queue.group_id, now - 60),
+        )
+    peers = [*range(1000, 2000), 71, 72]
+    for offset in range(0, len(peers), 50):
+        batch = [request(queue, 2, peer=peer) for peer in peers[offset : offset + 50]]
+        for item in batch:
+            item["created_at"] = now - 10
+        await queue.ingest(batch)
+
+    jobs = [await queue.claim("bot_inbox") for _ in range(4)]
+    assert [job["peer_id"] for job in jobs] == [71, 1000, 72, 1001]
+    # Create an outbox with the cold answers first, independent of inbox ordering.
+    for job in sorted(jobs, key=lambda item: -item["peer_id"]):
+        await queue.plan(job, [{"method": "send", "params": {"message": "ответ"}}])
+    sent = [await queue.claim("bot_outbox") for _ in range(4)]
+    assert [job["peer_id"] for job in sent] == [72, 1001, 71, 1000]
+
+
+@pytest.mark.asyncio
+async def test_priority_query_timeout_keeps_fifo_usable(store, monkeypatch):
+    import psycopg
+
+    queue = QueueStore(store.dsn, store.group_id, overload_wait_seconds=5)
+    batch = [request(queue, 1, peer=peer) for peer in (20, 10)]
+    for item in batch:
+        item["created_at"] -= 10
+    await queue.ingest(batch)
+    next_job = queue._ready_job
+    probes = 0
+
+    async def unavailable(conn, table, now, returning_before=None, returning=True):
+        nonlocal probes
+        if returning_before is not None:
+            probes += 1
+            raise psycopg.errors.QueryCanceled("priority probe timed out")
+        return await next_job(conn, table, now, returning_before, returning)
+
+    monkeypatch.setattr(queue, "_ready_job", unavailable)
+    assert (await queue.claim("bot_inbox"))["peer_id"] == 20
+    assert (await queue.claim("bot_inbox"))["peer_id"] == 10
+    assert probes == 1
+
+
+@pytest.mark.asyncio
+async def test_only_confirmed_direct_address_reply_marks_dialogue_as_returning(store):
+    queue = QueueStore(store.dsn, store.group_id, overload_wait_seconds=5)
+    for peer, automatic_code, accepted in ((70, True, True), (71, True, False), (72, False, True)):
+        await queue.ingest([request(queue, 1, peer=peer)])
+        inbox = await queue.claim("bot_inbox")
+        await queue.plan(inbox, [{"method": "send", "params": {"message": "ответ"}, "automatic_code": automatic_code}])
+        outbox = await queue.claim("bot_outbox")
+        if accepted:
+            await queue.save_result(outbox, 123)
+        await queue.finish(outbox)
+    saved = await queue.get_state("direct_answer:70")
+    assert saved["first_at"] == saved["updated_at"]
+    assert await queue.get_state("direct_answer:71") is None
+    assert await queue.get_state("direct_answer:72") is None
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("field", ["geo", "attachments", "payload", "reply_message", "fwd_messages"])
 async def test_different_message_context_is_never_treated_as_a_duplicate(store, field):
     queue = await limited(store)
