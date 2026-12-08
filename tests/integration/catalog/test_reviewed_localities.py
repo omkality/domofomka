@@ -189,6 +189,25 @@ def test_reviewed_bindings_keep_source_rows_codes_and_old_buttons(reviewed, tmp_
         assert stats["reviewed_locality_linked_source_rows"] == 3
 
 
+def test_source_abbreviations_and_multiple_notes_stay_in_one_known_path(reviewed):
+    full, legacy, gar = reviewed
+    path = gar / "99" / "AS_ADDR_OBJ_20260101.XML"
+    tree = ET.parse(path)
+    tree.find("ROW[@OBJECTID='1']").set("NAME", "Учебная")
+    tree.find("ROW[@ID='301']").set("TYPENAME", "п.")
+    tree.write(path, encoding="utf-8")
+    with closing(sqlite3.connect(full)) as db, closing(sqlite3.connect(legacy)) as src:
+        src.execute("UPDATE codes SET city='Учебная область, Учебный округ, с. Лазурное' WHERE id IN (2,3)")
+        src.execute("UPDATE codes SET street='Полевая (пос. Лазурное) (Учебный район)' WHERE id=4")
+        links, result = mappings(db, src, gar, PLAN)
+        assert [link["source"] for link in links] == ["historical", "note"]
+        assert result["skipped"] == {}
+        src.execute("UPDATE codes SET street='Полевая (пос. Лазурное) (Учебный округ)' WHERE id=4")
+        links, result = mappings(db, src, gar, PLAN)
+        assert [link["source"] for link in links] == ["historical"]
+        assert result["skipped"] == {"note": "source_rows_disagree"}
+
+
 @pytest.mark.parametrize("conflict", ["next_id", "guid", "dates", "homonym", "municipality"])
 def test_historical_type_requires_continuous_identity_and_actual_parents(reviewed, conflict):
     full, legacy, gar = reviewed

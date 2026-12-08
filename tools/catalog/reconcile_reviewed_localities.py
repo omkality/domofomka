@@ -17,17 +17,18 @@ from tools.catalog.import_gar import house_number, records
 from tools.catalog.reconcile_street_order import apply
 
 RESOLUTION = "gar_reviewed_locality"
-LOCALITY_NOTE = re.compile(r"\s*([^()]+?)\s*\(\s*([^()]+?)\s*\)\s*")
+LOCALITY_NOTE = re.compile(r"\s*([^()]+?)\s*((?:\([^()]+\)\s*)+)")
 ADDRESS_TYPES = (
     ("г", "город"),
     ("с", "село"),
     ("д", "деревня"),
-    ("п", "поселок"),
+    ("п", "пос", "поселок"),
     ("пгт", "п.г.т", "поселок городского типа"),
     ("рп", "рабочий поселок"),
     ("г.о", "городской округ"),
     ("м.о", "муниципальный округ"),
     ("р-н", "район"),
+    ("обл", "область"),
 )
 
 type GarRow = dict[str, str]
@@ -216,10 +217,11 @@ def source_reason(row: sqlite3.Row, evidence: HouseEvidence) -> str | None:
         return None
     original = row["street"] or ""
     if note := LOCALITY_NOTE.fullmatch(original):
+        locality, *parents = map(key, re.findall(r"\(([^()]+)\)", note[2]))
         if (
             key(note[1]) == key(evidence.street["NAME"])
-            and key(note[2]) in labels(evidence.locality)
-            and any(in_path(city, path) for path in evidence.parents)
+            and locality in labels(evidence.locality)
+            and any(in_path(city, path) and in_path(parents, path) for path in evidence.parents)
         ):
             return "parenthetical_locality"
     elif key(original) == key(evidence.street["NAME"]) and any(in_path(city[:-1], path) for path in evidence.parents):
