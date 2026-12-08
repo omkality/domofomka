@@ -40,6 +40,17 @@ def records(path: Path) -> Iterator[dict[str, str]]:
             root.clear()
 
 
+def house_number(row: dict[str, str]) -> str:
+    """Сохранить полный номер дома с корпусом, строением и другими дополнениями ГАР."""
+    additions = {"1": "к", "2": "с", "3": "соор", "4": "лит"}
+    number = row.get("HOUSENUM", "")
+    for suffix in ("1", "2"):
+        if row.get("ADDNUM" + suffix):
+            kind = row.get("ADDTYPE" + suffix, "None")
+            number += additions.get(kind, "тип" + kind) + row["ADDNUM" + suffix]
+    return number
+
+
 def region_job(args: tuple[str, str, str]) -> dict:
     """Импортировать один регион в отдельный локальный артефакт."""
     source, output, region = args
@@ -82,14 +93,10 @@ def region_job(args: tuple[str, str, str]) -> dict:
                 (int(row["OBJECTID"]), row["NAME"], row["TYPENAME"], int(row["LEVEL"])),
             )
     db.commit()
-    additions = {"1": "к", "2": "с", "3": "соор", "4": "лит"}
     for row in records(file("HOUSES")):
         if row.get("ISACTUAL") != "1" or row.get("ISACTIVE") != "1":
             continue
-        number = row.get("HOUSENUM", "")
-        for n in ("1", "2"):
-            if row.get("ADDNUM" + n):
-                number += additions.get(row.get("ADDTYPE" + n), "тип" + str(row.get("ADDTYPE" + n))) + row["ADDNUM" + n]
+        number = house_number(row)
         if not number:
             continue
         db.execute(
