@@ -1,18 +1,19 @@
 {
   "enabled": true,
-  "source_revision": "4b5591a46b850ce860051b142fb1133f1f664100da3e45cf01211c35e6cd93d8",
-  "target_revision": "9d79c9fed085ef3c289d660c5fa5dbbb1d5639943b67aeed1618892e34c8ec0a",
-  "patch_sha256": "ae90c69eb28ba1f3b8dba55a1605463a58cd3f5e7c0da176fc3881e7f16fdd13",
-  "patch_bytes": 2406576,
-  "raw_bytes": 13703611,
+  "environment": "dev",
+  "source_revision": "9d79c9fed085ef3c289d660c5fa5dbbb1d5639943b67aeed1618892e34c8ec0a",
+  "target_revision": "d2ee61b257e5ed6fb27ee90153c7db5e4503128e407a99aa217cece47779f3b5",
+  "patch_sha256": "d6e068f9543809578d6eaf3e3013ebde3e1c3f28c79e0e9d3218d3d7eab8e334",
+  "patch_bytes": 222153,
+  "raw_bytes": 492436,
   "changed_rows": {
-    "buildings": 25,
-    "codes": 124,
-    "aliases": 46,
-    "streets": 1,
-    "street_houses": 2,
-    "alias_search": 62613,
-    "metadata": 2,
-    "provenance": 63
+    "codes": 48,
+    "aliases": 17,
+    "alias_search": 10,
+    "buildings": 7,
+    "provenance": 25,
+    "streets": 3,
+    "street_houses": 6,
+    "metadata": 2
   }
 }

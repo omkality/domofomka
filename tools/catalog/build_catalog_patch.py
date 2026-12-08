@@ -107,6 +107,7 @@ def build(old_catalog: Path, new_catalog: Path, old_full: Path, new_full: Path, 
     output.write_bytes(data)
     manifest = {
         "enabled": True,
+        "environment": "dev",
         "source_revision": patch["source_revision"],
         "target_revision": patch["target_revision"],
         "patch_sha256": hashlib.sha256(data).hexdigest(),

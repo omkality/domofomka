@@ -68,6 +68,7 @@ def test_ci_release_cannot_select_legacy_runtime():
 
 
 def test_latency_snapshot_leaves_running_release_untouched(tmp_path, monkeypatch):
+    pytest.importorskip("fcntl", reason="Deployment entry point uses a POSIX host lock")
     deployment, _, candidate, previous = prepare(tmp_path)
     (candidate / "release.json").write_text(json.dumps(dict(manifest(), latency_snapshot=True)))
     calls = []
@@ -90,6 +91,7 @@ def test_latency_snapshot_cannot_request_catalog_maintenance():
 
 
 def test_latency_followup_runs_once_after_the_switch(tmp_path, monkeypatch):
+    pytest.importorskip("fcntl", reason="Deployment entry point uses a POSIX host lock")
     deployment, _, candidate, _ = prepare(tmp_path)
     (candidate / "release.json").write_text(json.dumps(dict(manifest(), latency_followup=True)))
     calls = []
@@ -110,6 +112,17 @@ def test_latency_followup_runs_once_after_the_switch(tmp_path, monkeypatch):
 def test_catalog_layout_request_is_dev_only_and_named(target, layout):
     with pytest.raises(ValueError, match="catalog layout"):
         validate_manifest(dict(manifest(), environment=target, catalog_layout=layout), target)
+
+
+def test_prod_deploy_skips_an_explicit_dev_catalog_patch(tmp_path, monkeypatch):
+    (tmp_path / ".env").touch()
+    deployment = Deployment(tmp_path, "prod")
+    monkeypatch.setattr(
+        "ops.deploy.run",
+        lambda *_args, **_kwargs: SimpleNamespace(stdout=json.dumps({"enabled": True, "environment": "dev"})),
+    )
+    monkeypatch.setattr(deployment, "catalog_revision", lambda _: pytest.fail("Dev patch must skip prod"))
+    assert deployment.catalog_change(manifest()["api"]) is None
 
 
 def test_catalog_layout_disk_guard_does_not_stop_applications(tmp_path, monkeypatch):

@@ -439,6 +439,11 @@ class Deployment:
         )
         if not info.get("enabled"):
             return None
+        scope = info.get("environment")
+        if scope not in (None, "dev"):
+            raise ValueError("Invalid catalog patch environment")
+        if scope == "dev" and self.target == "prod":
+            return None
         database = urlsplit(self.config.get("CATALOG_DATABASE_URL", "").strip("\"'")).path.lstrip("/")
         if not re.fullmatch(r"domofomka_catalog_[A-Za-z0-9_]+", database):
             raise ValueError("Unexpected catalog database")
