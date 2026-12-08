@@ -68,6 +68,7 @@ def test_ci_release_cannot_select_legacy_runtime():
 
 
 def test_latency_snapshot_leaves_running_release_untouched(tmp_path, monkeypatch):
+    pytest.importorskip("fcntl", reason="Deployment entry point uses a POSIX host lock")
     deployment, _, candidate, previous = prepare(tmp_path)
     (candidate / "release.json").write_text(json.dumps(dict(manifest(), latency_snapshot=True)))
     calls = []
@@ -90,6 +91,7 @@ def test_latency_snapshot_cannot_request_catalog_maintenance():
 
 
 def test_latency_followup_runs_once_after_the_switch(tmp_path, monkeypatch):
+    pytest.importorskip("fcntl", reason="Deployment entry point uses a POSIX host lock")
     deployment, _, candidate, _ = prepare(tmp_path)
     (candidate / "release.json").write_text(json.dumps(dict(manifest(), latency_followup=True)))
     calls = []
@@ -110,6 +112,51 @@ def test_latency_followup_runs_once_after_the_switch(tmp_path, monkeypatch):
 def test_catalog_layout_request_is_dev_only_and_named(target, layout):
     with pytest.raises(ValueError, match="catalog layout"):
         validate_manifest(dict(manifest(), environment=target, catalog_layout=layout), target)
+
+
+@pytest.mark.parametrize(
+    ("target", "patch_scope"),
+    [("prod", {"environment": "dev"}), ("prod", {}), ("dev", {"environment": "prod"})],
+)
+def test_deploy_skips_catalog_patches_for_other_environments(tmp_path, monkeypatch, target, patch_scope):
+    (tmp_path / (".env" if target == "prod" else ".env.dev")).touch()
+    deployment = Deployment(tmp_path, target)
+    monkeypatch.setattr(
+        "ops.deploy.run",
+        lambda *_args, **_kwargs: SimpleNamespace(stdout=json.dumps({"enabled": True, **patch_scope})),
+    )
+    monkeypatch.setattr(deployment, "catalog_revision", lambda _: pytest.fail("Wrong environment must skip patch"))
+    assert deployment.catalog_change(manifest()["api"]) is None
+
+
+def test_prod_catalog_patch_checks_the_base_and_is_idempotent(tmp_path, monkeypatch):
+    (tmp_path / ".env").write_text("CATALOG_DATABASE_URL=postgresql://queue/domofomka_catalog_test\n")
+    deployment = Deployment(tmp_path, "prod")
+    data = b"reviewed artifact"
+    info = {
+        "enabled": True,
+        "environment": "prod",
+        "source_revision": "a" * 64,
+        "target_revision": "b" * 64,
+        "patch_sha256": hashlib.sha256(data).hexdigest(),
+        "patch_bytes": len(data),
+        "raw_bytes": 60,
+    }
+    directory = deployment.home / "catalog-candidates"
+    directory.mkdir(parents=True)
+    patch = directory / (info["patch_sha256"] + ".json.gz")
+    patch.write_bytes(data)
+    monkeypatch.setattr("ops.deploy.run", lambda *a, **k: SimpleNamespace(stdout=json.dumps(info)))
+    monkeypatch.setattr(deployment, "free_space", lambda _: None)
+    monkeypatch.setattr(deployment, "catalog_revision", lambda _: info["source_revision"])
+    assert deployment.catalog_change(manifest()["api"]) == dict(
+        info, image=manifest()["api"], database="domofomka_catalog_test", patch=str(patch)
+    )
+    monkeypatch.setattr(deployment, "catalog_revision", lambda _: info["target_revision"])
+    assert deployment.catalog_change(manifest()["api"]) is None
+    monkeypatch.setattr(deployment, "catalog_revision", lambda _: "d" * 64)
+    with pytest.raises(ValueError, match="reviewed base revision"):
+        deployment.catalog_change(manifest()["api"])
 
 
 def test_catalog_layout_disk_guard_does_not_stop_applications(tmp_path, monkeypatch):

@@ -439,14 +439,19 @@ class Deployment:
         )
         if not info.get("enabled"):
             return None
+        scope = info.get("environment")
+        if scope not in (None, "dev", "prod"):
+            raise ValueError("Invalid catalog patch environment")
+        if (scope or "dev") != self.target:
+            return None
         database = urlsplit(self.config.get("CATALOG_DATABASE_URL", "").strip("\"'")).path.lstrip("/")
         if not re.fullmatch(r"domofomka_catalog_[A-Za-z0-9_]+", database):
             raise ValueError("Unexpected catalog database")
         current = self.catalog_revision(database)
         if current == info["target_revision"]:
             return None
-        if self.target != "dev" or current != info["source_revision"]:
-            raise ValueError("Catalog changes require the reviewed dev base")
+        if current != info["source_revision"]:
+            raise ValueError("Catalog changes require the reviewed base revision")
         if not re.fullmatch(r"[0-9a-f]{64}", info["patch_sha256"]) or not 0 < info["raw_bytes"] <= 67108864:
             raise ValueError("Invalid catalog release manifest")
         patch = self.home / "catalog-candidates" / (info["patch_sha256"] + ".json.gz")
@@ -572,8 +577,9 @@ class Deployment:
 
     def run_catalog(self, info: dict, reverse: bool = False) -> None:
         """Запустить ограниченный контейнер применения или обращения патча."""
-        if self.target != "dev":
-            raise ValueError("Catalog mutation is dev-only")
+        if (info.get("environment") or "dev") != self.target:
+            raise ValueError("Catalog patch targets a different environment")
+        self.verify_environment()
         self.free_space()
         run(
             ["docker", "stop", "--time", "30", f"{self.project}-vkbot-1", f"{self.project}-api-1"],
@@ -587,10 +593,11 @@ class Deployment:
             run(["docker", "rm", "-f", client], stdout=subprocess.DEVNULL)
         environment = dict(item.split("=", 1) for item in self.inspect("queue")["Config"]["Env"] if "=" in item)
         password = quote(environment["POSTGRES_PASSWORD"], safe="")
+        app_environment = "production" if self.target == "prod" else "development"
         with tempfile.TemporaryDirectory(dir=self.home, prefix="catalog-admin-") as directory:
             env_file = Path(directory) / "environment"
             env_file.write_text(
-                "APP_ENVIRONMENT=development\nEXPECTED_VK_GROUP_ID=223949627\n"
+                f"APP_ENVIRONMENT={app_environment}\n"
                 f"CATALOG_ADMIN_DSN=postgresql://domofomka:{password}@queue:5432/{info['database']}\n"
             )
             env_file.chmod(0o600)
