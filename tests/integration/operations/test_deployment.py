@@ -114,15 +114,49 @@ def test_catalog_layout_request_is_dev_only_and_named(target, layout):
         validate_manifest(dict(manifest(), environment=target, catalog_layout=layout), target)
 
 
-def test_prod_deploy_skips_an_explicit_dev_catalog_patch(tmp_path, monkeypatch):
-    (tmp_path / ".env").touch()
-    deployment = Deployment(tmp_path, "prod")
+@pytest.mark.parametrize(
+    ("target", "patch_scope"),
+    [("prod", {"environment": "dev"}), ("prod", {}), ("dev", {"environment": "prod"})],
+)
+def test_deploy_skips_catalog_patches_for_other_environments(tmp_path, monkeypatch, target, patch_scope):
+    (tmp_path / (".env" if target == "prod" else ".env.dev")).touch()
+    deployment = Deployment(tmp_path, target)
     monkeypatch.setattr(
         "ops.deploy.run",
-        lambda *_args, **_kwargs: SimpleNamespace(stdout=json.dumps({"enabled": True, "environment": "dev"})),
+        lambda *_args, **_kwargs: SimpleNamespace(stdout=json.dumps({"enabled": True, **patch_scope})),
     )
-    monkeypatch.setattr(deployment, "catalog_revision", lambda _: pytest.fail("Dev patch must skip prod"))
+    monkeypatch.setattr(deployment, "catalog_revision", lambda _: pytest.fail("Wrong environment must skip patch"))
     assert deployment.catalog_change(manifest()["api"]) is None
+
+
+def test_prod_catalog_patch_checks_the_base_and_is_idempotent(tmp_path, monkeypatch):
+    (tmp_path / ".env").write_text("CATALOG_DATABASE_URL=postgresql://queue/domofomka_catalog_test\n")
+    deployment = Deployment(tmp_path, "prod")
+    data = b"reviewed artifact"
+    info = {
+        "enabled": True,
+        "environment": "prod",
+        "source_revision": "a" * 64,
+        "target_revision": "b" * 64,
+        "patch_sha256": hashlib.sha256(data).hexdigest(),
+        "patch_bytes": len(data),
+        "raw_bytes": 60,
+    }
+    directory = deployment.home / "catalog-candidates"
+    directory.mkdir(parents=True)
+    patch = directory / (info["patch_sha256"] + ".json.gz")
+    patch.write_bytes(data)
+    monkeypatch.setattr("ops.deploy.run", lambda *a, **k: SimpleNamespace(stdout=json.dumps(info)))
+    monkeypatch.setattr(deployment, "free_space", lambda _: None)
+    monkeypatch.setattr(deployment, "catalog_revision", lambda _: info["source_revision"])
+    assert deployment.catalog_change(manifest()["api"]) == dict(
+        info, image=manifest()["api"], database="domofomka_catalog_test", patch=str(patch)
+    )
+    monkeypatch.setattr(deployment, "catalog_revision", lambda _: info["target_revision"])
+    assert deployment.catalog_change(manifest()["api"]) is None
+    monkeypatch.setattr(deployment, "catalog_revision", lambda _: "d" * 64)
+    with pytest.raises(ValueError, match="reviewed base revision"):
+        deployment.catalog_change(manifest()["api"])
 
 
 def test_catalog_layout_disk_guard_does_not_stop_applications(tmp_path, monkeypatch):

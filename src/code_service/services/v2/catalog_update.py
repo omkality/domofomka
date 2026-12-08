@@ -1,4 +1,4 @@
-"""Атомарный обратимый патч каталога dev. Никаких обращений к VK или очереди.
+"""Атомарный обратимый патч каталога PostgreSQL.
 
 Исполняется отдельным процессом из проверенного API-образа; административный DSN
 передаётся только через временное окружение. Дамп кодов в Git не помещается.
@@ -234,18 +234,19 @@ def migrate(dsn: str, patch: dict, reverse: bool = False) -> dict:
 
 
 def main() -> None:
-    """Атомарный обратимый патч каталога dev. Никаких обращений к VK или очереди."""
+    """Прочитать манифест или применить патч в указанном в нём окружении."""
     parser = argparse.ArgumentParser()
     parser.add_argument("action", choices=["inspect", "apply", "reverse"])
     parser.add_argument("--patch", type=Path)
     args = parser.parse_args()
-    if args.action == "inspect":
-        print(json.dumps(manifest()))  # noqa: T201
-        return
-    if os.environ.get("APP_ENVIRONMENT") != "development" or os.environ.get("EXPECTED_VK_GROUP_ID") != "223949627":
-        raise ValueError("Catalog mutation restricted to dedicated dev")
-    data = args.patch.read_bytes()
     release = manifest()
+    if args.action == "inspect":
+        print(json.dumps(release))  # noqa: T201
+        return
+    environment = {"development": "dev", "production": "prod"}.get(os.environ.get("APP_ENVIRONMENT", ""))
+    if environment != (release.get("environment") or "dev"):
+        raise ValueError("Catalog patch targets a different environment")
+    data = args.patch.read_bytes()
     if not release.get("enabled") or hashlib.sha256(data).hexdigest() != release["patch_sha256"]:
         raise ValueError("Unexpected patch digest")
     with gzip.open(args.patch, "rb") as stream:
