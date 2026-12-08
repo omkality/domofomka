@@ -87,7 +87,11 @@ def test_prod_catalog_cli_applies_and_reverses_only_in_the_authorized_environmen
     patch_database, tmp_path, monkeypatch
 ):
     patch = tmp_path / "patch.json.gz"
-    data = gzip.compress(json.dumps(payload()).encode())
+    reviewed = payload()
+    # Dev stores a physical street layout marker that this production fixture does not have.
+    reviewed["source_counts"]["metadata"] += 1
+    reviewed["target_counts"]["metadata"] += 1
+    data = gzip.compress(json.dumps(reviewed).encode())
     patch.write_bytes(data)
     release = {"enabled": True, "environment": "prod", "patch_sha256": hashlib.sha256(data).hexdigest()}
     monkeypatch.setattr(catalog_update, "manifest", lambda: release)
@@ -119,9 +123,10 @@ def test_bad_preimage_does_not_change_other_rows(patch_database):
         assert db.execute("SELECT count(*) FROM pg_indexes WHERE indexname LIKE 'catalog_patch_%'").fetchone()[0] == 0
 
 
-def test_failed_postcondition_rolls_back_all_changes(patch_database):
+@pytest.mark.parametrize("table", ["codes", "metadata"])
+def test_failed_postcondition_rolls_back_all_changes(patch_database, table):
     patch = copy.deepcopy(payload())
-    patch["target_counts"]["codes"] = 2
+    patch["target_counts"][table] += 1
     original = snapshot(patch_database)
     with pytest.raises(ValueError, match="row count differs"):
         migrate(patch_database, patch)
