@@ -127,7 +127,9 @@ async def test_history_after_half_day_offline_is_bounded_and_longpoll_replay_is_
         },
         getHistory=lambda **kw: {"count": 6, "items": messages},
     )
-    settings = SimpleNamespace(recovery_overlap_seconds=900, recovery_bootstrap_seconds=86400)
+    settings = SimpleNamespace(
+        recovery_overlap_seconds=900, recovery_bootstrap_seconds=86400, recovery_not_before_epoch=0
+    )
     assert (await Reconciler(SimpleNamespace(messages=messages_api), queue, settings).run()) == 6
     assert [r["text"] for r in (await pending_messages(queue)) if r["status"] == "pending"] == [
         "адрес 4",
@@ -136,6 +138,42 @@ async def test_history_after_half_day_offline_is_bounded_and_longpoll_replay_is_
     ]
     assert (await queue.ingest([event_record(queue.group_id, "message_new", {"message": m}) for m in messages])) == 0
     assert len(await pending_messages(queue)) == 6
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_cutoff", [False, True])
+async def test_stale_watermark_and_overlap_respect_history_age_and_cutoff(store, use_cutoff):
+    from src.vkbot.recovery import Reconciler
+
+    queue = await limited(store)
+    now = int(time.time())
+    await queue.set_state("tracking_started", now - 15 * 86400)
+    await queue.set_state("reconcile_watermark", now - 14 * 86400)
+    messages = [
+        dict(record(queue, cmid=number)["payload"]["message"], date=now - age, text=f"адрес {number}")
+        for number, age in [(4, 30), (3, 120), (2, 2 * 86400), (1, 13 * 86400)]
+    ]
+    vk = SimpleNamespace(
+        messages=SimpleNamespace(
+            getConversations=lambda **kw: {
+                "count": 1,
+                "items": [{"conversation": {"peer": {"id": 10, "type": "user"}}, "last_message": messages[0]}],
+            },
+            getHistory=lambda **kw: {"count": len(messages), "items": messages},
+        ),
+    )
+    settings = SimpleNamespace(
+        recovery_overlap_seconds=900,
+        recovery_bootstrap_seconds=86400,
+        recovery_not_before_epoch=now - 60 if use_cutoff else 0,
+    )
+    expected = ["адрес 4"] if use_cutoff else ["адрес 3", "адрес 4"]
+    reconciler = Reconciler(vk, queue, settings)
+
+    assert await reconciler.run() == len(expected)
+    assert await reconciler.run() == 0
+    assert [row["text"] for row in (await pending_messages(queue))] == expected
+    assert await queue.get_state("reconcile_watermark") >= now
 
 
 @pytest.mark.asyncio
