@@ -71,6 +71,12 @@ def migrate(dsn: str, patch: dict, reverse: bool = False) -> dict:
             return {"changed": False, "revision": target}
         if revision != source:
             raise ValueError("Unexpected catalog base revision")
+        source_counts = patch["target_counts" if reverse else "source_counts"]
+        expected = dict(patch["source_counts" if reverse else "target_counts"])
+        if "metadata" in expected:
+            # Метаданные раскладки улиц могут отличаться при одной ревизии данных.
+            metadata_count = db.execute("SELECT count(*) FROM metadata").fetchone()[0]
+            expected["metadata"] = metadata_count + expected["metadata"] - source_counts["metadata"]
         # Проверка внешних ключей при объединении домов иначе перечитывает миллион
         # строк для каждого удаляемого ID. Индексы нужны только этой транзакции;
         # после операции они удаляются и не занимают диск постоянно.
@@ -216,15 +222,10 @@ def migrate(dsn: str, patch: dict, reverse: bool = False) -> dict:
             """,
             (target,),
         )
-        expected = patch["source_counts"] if reverse else patch["target_counts"]
         for table, count in expected.items():
             if table not in TABLES:
                 raise ValueError("Unknown expected table")
             query = sql.SQL("SELECT count(*) FROM {}").format(sql.Identifier(table))
-            if table == "metadata":
-                query += sql.SQL(
-                    " WHERE key NOT IN ('source_catalog_sha256','catalog_schema_version','publication_state')"
-                )
             actual = db.execute(query).fetchone()[0]
             if actual != count:
                 raise ValueError("Catalog row count differs from review")
