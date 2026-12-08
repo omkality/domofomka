@@ -39,6 +39,7 @@ def settings() -> SimpleNamespace:
         geo_retry_max_age_seconds=1800,
         recovery_overlap_seconds=15,
         recovery_bootstrap_seconds=100,
+        recovery_not_before_epoch=0,
     )
 
 
@@ -252,7 +253,10 @@ async def test_last_batch_with_one_of_many_entrances_still_requires_selection(pr
 
 
 @pytest.mark.asyncio
-async def test_recovery_uses_watermark_and_preserves_untracked_new_requests(settings: SimpleNamespace) -> None:
+async def test_recovery_uses_watermark_and_preserves_untracked_new_requests(
+    settings: SimpleNamespace, monkeypatch
+) -> None:
+    monkeypatch.setattr("src.vkbot.recovery.time.time", lambda: 210)
     store = queue_mock(group_id=1)
     store.muted_peers = frozenset({9})
     store.get_state.side_effect = lambda key, default=None: {"tracking_started": 100, "reconcile_watermark": 200}.get(
@@ -308,7 +312,11 @@ async def test_recovery_does_not_advance_checkpoint_on_failure(settings: SimpleN
 
 
 @pytest.mark.asyncio
-async def test_history_commits_pages_and_preserves_replies_across_pages(settings: SimpleNamespace) -> None:
+@pytest.mark.parametrize("reply_key", ["id", "conversation_message_id"])
+async def test_history_commits_pages_and_preserves_replies_across_pages(
+    settings: SimpleNamespace, monkeypatch, reply_key
+) -> None:
+    monkeypatch.setattr("src.vkbot.recovery.time.time", lambda: 210)
     store = queue_mock(group_id=1)
     store.get_state.side_effect = lambda name, default=None: {"tracking_started": 180, "reconcile_watermark": 200}.get(
         name, default
@@ -319,25 +327,65 @@ async def test_history_commits_pages_and_preserves_replies_across_pages(settings
         "count": 1,
         "items": [{"conversation": {"peer": {"type": "user", "id": 10}}, "last_message": {"date": 205}}],
     }
-    recent = {"id": 3, "peer_id": 10, "from_id": 10, "date": 204}
-    old = {"id": 1, "peer_id": 10, "from_id": 10, "date": 195}
+    recent = {"id": 3, "conversation_message_id": 1, "peer_id": 10, "from_id": 10, "date": 204}
+    old = {"id": 1, "conversation_message_id": 71, "peer_id": 10, "from_id": 10, "date": 195}
+    first_page = {
+        "count": 3,
+        "items": [{"id": 4, "out": 1, "date": 205, "reply_message": {reply_key: old[reply_key]}}, recent],
+    }
     vk.messages.getHistory.side_effect = [
-        {"count": 3, "items": [{"id": 4, "out": 1, "date": 205, "reply_message": {"id": 1}}, recent]},
+        first_page,
         ReadTimeout(),
     ]
     reconciler = Reconciler(vk, store, settings)
     with pytest.raises(ReadTimeout):
         await reconciler.run()
     assert store.ingest.call_args.args[0][0]["payload"]["message"] == recent
+    assert store.ingest.call_args.args[0][0].get("status", "pending") == "pending"
     store.set_state.assert_not_called()
 
     vk.messages.getHistory.side_effect = [
-        {"count": 3, "items": [{"id": 4, "out": 1, "date": 205, "reply_message": {"id": 1}}, recent]},
+        first_page,
         {"count": 3, "items": [old]},
     ]
     assert await reconciler.run() == 2
     assert store.ingest.call_args.args[0][0]["status"] == "done"
     store.set_state.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_history_missing_reply_ids_does_not_abort_or_repeat_an_uncertain_answer(
+    settings: SimpleNamespace, monkeypatch
+) -> None:
+    monkeypatch.setattr("src.vkbot.recovery.time.time", lambda: 220)
+    store = queue_mock(group_id=1)
+    store.get_state.side_effect = lambda name, default=None: {"tracking_started": 180, "reconcile_watermark": 200}.get(
+        name, default
+    )
+    store.ingest.side_effect = len
+    vk = MagicMock()
+    recent = {"conversation_message_id": 8, "peer_id": 10, "from_id": 10, "date": 213}
+    vk.messages.getConversations.return_value = {
+        "count": 1,
+        "items": [{"conversation": {"peer": {"type": "user", "id": 10}}, "last_message": recent}],
+    }
+    vk.messages.getHistory.return_value = {
+        "count": 3,
+        "items": [
+            recent,
+            {"id": 7, "out": 1, "date": 212, "reply_message": {"from_id": 10}},
+            {"id": 6, "peer_id": 10, "from_id": 10, "date": 210},
+        ],
+    }
+
+    assert await Reconciler(vk, store, settings).run() == 2
+    records = store.ingest.call_args.args[0]
+    assert [(row["event_key"], row.get("status", "pending")) for row in records] == [
+        ("message:10:id:6", "done"),
+        ("message:10:cmid:8", "pending"),
+    ]
+    assert records[0]["payload"]["_queue_disposition"] == "history_reply_without_id"
+    store.set_state.assert_awaited_once_with("reconcile_watermark", 220)
 
 
 @pytest.mark.asyncio

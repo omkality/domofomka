@@ -56,7 +56,8 @@ class VKBotSettings(BaseSettings):
     recovery_interval_seconds: float = 300
     recovery_request_interval_seconds: float = Field(default=2, ge=0, le=60)
     recovery_overlap_seconds: int = 900
-    recovery_bootstrap_seconds: int = 86400
+    recovery_bootstrap_seconds: int = Field(default=86400, ge=0)
+    recovery_not_before_epoch: int = Field(default=0, ge=0)
     app_environment: str = "production"
     expected_vk_group_id: str
     dev_faults_enabled: bool = False

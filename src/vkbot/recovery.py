@@ -11,6 +11,15 @@ from src.vkbot.queue import QueueStore, event_record
 PAGE_SIZE = 50
 
 
+def _message_ids(message: dict) -> set[tuple[str, int]]:
+    """Вернуть доступные идентификаторы VK с указанием их области действия."""
+    return {
+        (field, value)
+        for field in ("id", "conversation_message_id")
+        if isinstance(value := message.get(field), int) and value > 0
+    }
+
+
 class Reconciler:
     """Восстановление отсутствующих входящих сообщений из ограниченной истории VK."""
 
@@ -35,10 +44,15 @@ class Reconciler:
         upper = time.time()
         tracking = await self.store.get_state("tracking_started", upper)
         watermark = await self.store.get_state("reconcile_watermark")
-        lower = (
+        checkpoint = (
             watermark - self.settings.recovery_overlap_seconds
             if watermark is not None
             else tracking - self.settings.recovery_bootstrap_seconds
+        )
+        lower = max(
+            checkpoint,
+            upper - self.settings.recovery_bootstrap_seconds,
+            self.settings.recovery_not_before_epoch,
         )
         added = 0
         offset = 0
@@ -69,8 +83,9 @@ class Reconciler:
     async def _restore_dialogue(self, peer: int, lower: float, upper: float, tracking: float) -> int:
         """Сохранять историю постранично, учитывая ответы с более новых страниц."""
         added = 0
-        replies: set[int] = set()
+        replies: set[tuple[str, int]] = set()
         last_out = 0
+        last_reply_without_id = 0
         async for batch in self._history_pages(peer, lower):
             records = []
             # VK lists newest first. An outgoing reply may refer to a message on
@@ -78,19 +93,31 @@ class Reconciler:
             for message in batch:
                 if message.get("out"):
                     last_out = max(last_out, message["date"])
-                    if message.get("reply_message"):
-                        replies.add(message["reply_message"]["id"])
-            for message in sorted(batch, key=lambda m: (m["date"], m.get("conversation_message_id", m["id"]))):
-                if message.get("out") or message.get("from_id") != peer:
+                    reply = message.get("reply_message")
+                    if reply:
+                        identifiers = _message_ids(reply) if isinstance(reply, dict) else set()
+                        if identifiers:
+                            replies.update(identifiers)
+                        else:
+                            last_reply_without_id = max(last_reply_without_id, message["date"])
+            for message in sorted(
+                batch, key=lambda m: (m["date"], m.get("conversation_message_id") or m.get("id") or 0)
+            ):
+                if message.get("out") or message.get("from_id") != peer or message["date"] > upper:
                     continue
-                if message["date"] > upper:
+                identifiers = _message_ids(message)
+                if not identifiers:
                     continue
-                answered = message["id"] in replies
-                replies.discard(message["id"])
+                answered = not replies.isdisjoint(identifiers)
+                replies.difference_update(identifiers)
                 record = event_record(self.store.group_id, "message_new", {"message": message})
                 record["payload"]["_event_source"] = "history"
                 if answered or (message["date"] < tracking and message["date"] <= last_out):
                     record["status"] = "done"
+                elif message["date"] <= last_reply_without_id:
+                    # Иначе можно повторно ответить на сообщение, чей ответ VK вернул без ссылки.
+                    record["status"] = "done"
+                    record["payload"]["_queue_disposition"] = "history_reply_without_id"
                 records.append(record)
             if records:
                 added += await self.store.ingest(records)
