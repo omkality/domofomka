@@ -31,7 +31,7 @@ model {
     bot = container 'Бот VK' {
       description 'Один активный сборщик событий на сообщество. Обработчики и доставка отделены постоянной очередью.'
       collector = component 'Сбор событий' { description 'runtime.py: отдельный бюджет опроса Long Poll; события и квитанции сохраняются порциями. Курсор ts записывается с последней порцией.' }
-      history = component 'Сверка истории' { description 'recovery.py: постраничная запись в пределах окна восстановления с отдельной паузой между вызовами VK. Ссылки на ответы и история подавленных диалогов учитываются до постановки в очередь.' }
+      history = component 'Сверка истории' { description 'recovery.py: постраничная запись в пределах окна восстановления. Перед каждой страницей проверяется общий срок паузы VK. Ссылки на ответы учитываются до постановки в очередь.' }
       planner = component 'Планирование ответа' { description 'processor.py: проверка подписки с коротким кешем повторных отказов, запрос к HTTP API и подготовка эффектов.' }
       presentation = component 'Текст и клавиатуры' { description 'presentation.py и keyboard.py: чистые функции; лимит кнопок, отмена, возврат к адресам.' }
       sender = component 'Доставка' { description 'Асинхронный processor.py deliver: постоянный random_id для send; повтор того же edit; async-транзакция завершения после подтверждения. Лимит соединений QueueStore задаёт QUEUE_DB_MAX_CONCURRENT.' }
@@ -61,9 +61,9 @@ model {
         publication = table 'metadata' { description 'PK key. Версия схемы, publication_state и контрольная сумма опубликованного каталога.' }
       }
       queue = database 'Очередь и диагностика' {
-        inbox = table 'bot_inbox' { description 'Уникальность (group_id,event_key), lease, число попыток, next_at и статус. Done означает завершение обработки, а не обязательно отправку.' }
+        inbox = table 'bot_inbox' { description 'Уникальность (group_id,event_key), lease, число попыток, next_at и статус. Индекс (group_id,peer_id,глобальный ID VK) находит сохранённое сообщение по второму виду ID.' }
         outbox = table 'bot_outbox' { description 'FK inbox_id. Уникальность (inbox_id,effect_index), параметры send/edit, результат VK, lease и повтор.' }
-        state = table 'bot_state / bot_receipts' { description 'Курсоры Long Poll и восстановления, бюджеты по пользователю, защита от повторов после очистки старой очереди.' }
+        state = table 'bot_state / bot_receipts' { description 'Курсоры Long Poll и восстановления, бюджеты по пользователю, квитанции завершённых событий и дополнительные ключи сообщений.' }
         context = table 'bot_message_context' { description 'PK (group_id,peer_id,conversation_message_id). Результат поиска и навигация кнопок; индекс времени очистки.' }
         diagnostics = table 'request_log / spans' { description 'Запросы, этапы поиска и сетевые попытки. Отдельный бюджет хранения; ошибка записи аналитики не отменяет рабочую транзакцию.' }
       }

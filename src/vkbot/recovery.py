@@ -6,18 +6,10 @@ from collections.abc import AsyncIterator, Callable
 from typing import Any
 
 from src.vkbot.http import call_vk
+from src.vkbot.identity import message_ids
 from src.vkbot.queue import QueueStore, event_record
 
 PAGE_SIZE = 50
-
-
-def _message_ids(message: dict) -> set[tuple[str, int]]:
-    """Вернуть доступные идентификаторы VK с указанием их области действия."""
-    return {
-        (field, value)
-        for field in ("id", "conversation_message_id")
-        if isinstance(value := message.get(field), int) and value > 0
-    }
 
 
 class Reconciler:
@@ -36,6 +28,8 @@ class Reconciler:
         delay = self.last_request + self.request_interval_seconds - time.monotonic()
         if delay > 0:
             await asyncio.sleep(delay)
+        while (remaining := (await self.store.get_state("vk_paused_until", 0)) - time.time()) > 0:
+            await asyncio.sleep(remaining)
         self.last_request = time.monotonic()
         return await call_vk(method, count=PAGE_SIZE, **params)
 
@@ -95,7 +89,7 @@ class Reconciler:
                     last_out = max(last_out, message["date"])
                     reply = message.get("reply_message")
                     if reply:
-                        identifiers = _message_ids(reply) if isinstance(reply, dict) else set()
+                        identifiers = message_ids(reply) if isinstance(reply, dict) else set()
                         if identifiers:
                             replies.update(identifiers)
                         else:
@@ -105,7 +99,7 @@ class Reconciler:
             ):
                 if message.get("out") or message.get("from_id") != peer or message["date"] > upper:
                     continue
-                identifiers = _message_ids(message)
+                identifiers = message_ids(message)
                 if not identifiers:
                     continue
                 answered = not replies.isdisjoint(identifiers)

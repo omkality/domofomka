@@ -51,7 +51,7 @@ views {
               }
               when 'Временный сетевой сбой' {
                 domofomka.bot.planner -> domofomka.postgres.queue.inbox 'Сохраняет отложенный geo_retry с предельным возрастом' {
-                  notes 'Новый текст проходит вперёд и отменяет устаревшую геометку. Повторы не бесконечны.'
+                  notes 'Более новое сообщение отменяет геоповтор. Очерёдность определяют время VK и сопоставимые идентификаторы.'
                 }
               }
               else 'Адрес не определён или доступ DaData исчерпан' {
@@ -107,7 +107,7 @@ views {
     opt 'Процесс перезапущен или потерял Long Poll' {
       domofomka.bot.collector -> domofomka.postgres.queue.state 'Читает сохранённый ts'
       domofomka.bot.history -> domofomka.postgres.queue.state 'Читает watermark и окно перекрытия'
-      domofomka.bot.history -> vk 'Читает диалоги и пропускает историю для ID из списка подавления'
+      domofomka.bot.history -> vk 'Читает страницы диалогов с учётом общей паузы VK и списка подавления'
       domofomka.bot.history -> domofomka.postgres.queue.inbox 'Добавляет отсутствующие сообщения с защитой от дублей' {
         notes 'История восстанавливает текст и геометки. Callback, не доставленный и не записанный до остановки, восстановить нельзя.'
       }

@@ -11,7 +11,7 @@ Yoyo поддерживает SQL-файлы и Python-скрипты. В про
 
 | Каталог | Что меняет | Последняя исходная ревизия |
 | --- | --- | --- |
-| `src/infrastructure/database/migrations/queue/` | Inbox/outbox, контекст, состояние и диагностику | `0002-telemetry` |
+| `src/infrastructure/database/migrations/queue/` | Inbox/outbox, контекст, состояние и диагностику | `0003-message-id-index` |
 | `src/infrastructure/database/migrations/catalog/` | Каталог адресов, коды, индексы и связи | `0002-catalog-indexes` |
 
 Это две отдельные БД и две независимые цепочки. Применённые файлы **не редактируют
@@ -37,7 +37,7 @@ Yoyo создаст имя вида `20261114_01_abcde-add-queue-diagnostic-fiel
 
 ```sql
 -- Add optional diagnostic tag
--- depends: 0002-telemetry
+-- depends: 0003-message-id-index
 
 ALTER TABLE bot_inbox
   ADD COLUMN diagnostic_tag TEXT;
@@ -53,7 +53,7 @@ ALTER TABLE bot_inbox
 ```
 
 `-- depends:` содержит ID предыдущей миграции без расширения. После появления новых
-ревизий указывайте актуальный конец цепочки, а не всегда `0002-telemetry`.
+ревизий указывайте актуальный конец цепочки.
 У каталога зависимость своя. Пустой rollback уместен только при осознанной
 необратимости; в таком случае восстановление данных должно быть описано отдельно.
 
@@ -131,7 +131,7 @@ uv run --frozen --all-groups python -X utf8 -m pytest tests/integration/database
 
 from yoyo import step
 
-__depends__ = {"0002-telemetry"}
+__depends__ = {"0003-message-id-index"}
 
 steps = [
     step(

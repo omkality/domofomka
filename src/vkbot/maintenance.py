@@ -2,6 +2,7 @@
 
 import time
 
+from src.vkbot.identity import message_event_keys
 from src.vkbot.queue import QueueStore
 
 
@@ -24,7 +25,10 @@ async def compact(store: QueueStore, retention_seconds: float, context_seconds: 
             SELECT
               i.id,
               i.event_key,
-              i.peer_id
+              i.peer_id,
+              i.kind,
+              i.payload -> 'message' -> 'id' AS vk_id,
+              i.payload -> 'message' -> 'conversation_message_id' AS vk_cmid
             FROM
               bot_inbox AS i
             WHERE
@@ -55,13 +59,13 @@ async def compact(store: QueueStore, retention_seconds: float, context_seconds: 
             )
         ).fetchall()
         ids = [r["id"] for r in rows]
+        receipts = {row["event_key"] for row in rows}
         for row in rows:
-            await db.execute(
-                r"""
-                INSERT INTO bot_receipts VALUES (%s, %s) ON CONFLICT DO NOTHING
-                """,
-                (store.group_id, row["event_key"]),
-            )
+            if row["kind"] == "message_new":
+                receipts.update(
+                    message_event_keys(row["peer_id"], {"id": row["vk_id"], "conversation_message_id": row["vk_cmid"]})
+                )
+        await store._store_receipts(db, receipts)
         outgoing = (
             await db.execute(
                 r"""

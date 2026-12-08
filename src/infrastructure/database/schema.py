@@ -20,7 +20,7 @@ WHERE
 
 def _required(telemetry: bool) -> list[str]:
     """Выбрать обязательные ревизии очереди и включённой диагностики."""
-    return ["0001-queue", *(["0002-telemetry"] if telemetry else [])]
+    return ["0001-queue", "0003-message-id-index", *(["0002-telemetry"] if telemetry else [])]
 
 
 def _validate(rows: list[DictRow], required: list[str]) -> None:
