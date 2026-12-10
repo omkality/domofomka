@@ -200,7 +200,7 @@ class Processor:
                     type(lookup_id) is int
                     and lookup_id > 0
                     and self.reply_poll is not None
-                    and self.reply_poll.active()
+                    and self.reply_poll.active_for(peer)
                 ):
                     result = dict(result, **{POLL_LOOKUP: lookup_id})
                 note(result=search_result(result))
@@ -556,10 +556,10 @@ class Processor:
     async def _deliver_reply_poll(self, job: dict, params: dict) -> None:
         """Прикрепить пост к свежему подтверждённому ответу в текущем диалоге."""
         poll = self.reply_poll
-        if poll is None or params["attachment"] != poll.attachment or not poll.active():
+        peer = job["peer_id"]
+        if poll is None or params["attachment"] != poll.attachment or not poll.active_for(peer):
             await self.store.finish(job)
             return
-        peer = job["peer_id"]
         if await self._is_member(peer) is not True:
             await self.store.finish(job, poll_skipped=True)
             return
@@ -592,7 +592,7 @@ class Processor:
         ):
             await self.store.finish(job, poll_skipped=True)
             return
-        if poll.active() and await call_vk(self.vk.messages.edit, **params) != 1:
+        if poll.active_for(peer) and await call_vk(self.vk.messages.edit, **params) != 1:
             raise RuntimeError("VK did not confirm the poll edit")
         await self.store.finish(job)
 

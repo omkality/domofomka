@@ -39,6 +39,7 @@ class VKBotSettings(BaseSettings):
     reply_poll_attachment: str = Field(default="", pattern=r"^(?:wall-[1-9]\d*_[1-9]\d*)?$")
     reply_poll_text: str = Field(default="пройди, пожалуйста, опроc 💜", min_length=1, max_length=160)
     reply_poll_until_epoch: int = Field(default=0, ge=0)
+    reply_poll_excluded_peer_id: int = Field(default=0, ge=0, le=2**63 - 1)
     geo_retry_delay_seconds: float = Field(default=60, gt=0)
     geo_retry_max_age_seconds: float = Field(default=1800, gt=0)
     queue_retention_days: int = Field(default=180, ge=1)
