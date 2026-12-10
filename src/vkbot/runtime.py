@@ -21,6 +21,7 @@ from src.vkbot.membership import MembershipCache
 from src.vkbot.processor import Processor
 from src.vkbot.queue import QueueStore, event_record, retry_delay, safe_error
 from src.vkbot.recovery import Reconciler
+from src.vkbot.reply_poll import ReplyPoll
 
 logger = logging.getLogger(__name__)
 INGEST_BATCH_SIZE = 50
@@ -58,6 +59,11 @@ class Runtime:
             hint_interval_seconds=getattr(settings, "message_hint_interval_seconds", 15),
             muted_peers=getattr(settings, "incident_muted_peers", frozenset()),
             overload_wait_seconds=getattr(settings, "queue_overload_wait_seconds", 0),
+            reply_poll=ReplyPoll(
+                getattr(settings, "reply_poll_attachment", ""),
+                getattr(settings, "reply_poll_text", ""),
+                getattr(settings, "reply_poll_until_epoch", 0),
+            ),
         )
         self.store.environment = settings.app_environment
         self.gate = RateGate(settings.vk_min_interval_seconds)
@@ -342,6 +348,8 @@ class Runtime:
                             914,
                             917,
                         }
+                        if table == "bot_outbox" and job["method"] == "poll_edit" and job["attempts"] >= 2:
+                            permanent = True
                         delay = retry_delay(
                             job["attempts"],
                             self.settings.queue_retry_base_seconds,
