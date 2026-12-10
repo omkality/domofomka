@@ -1,6 +1,6 @@
 {
   "enabled": true,
-  "environment": "dev",
+  "environment": "prod",
   "source_revision": "d2ee61b257e5ed6fb27ee90153c7db5e4503128e407a99aa217cece47779f3b5",
   "target_revision": "0622038cf38d3573cd8097a33ad50c65db59db8f03018b8abae0c52e1cbc0cd3",
   "patch_sha256": "03329bd4d329b48392819683c6b55afc7e5552b0bd9826bf0f70f0b43a12f72c",
