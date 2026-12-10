@@ -63,6 +63,7 @@ class Runtime:
                 getattr(settings, "reply_poll_attachment", ""),
                 getattr(settings, "reply_poll_text", ""),
                 getattr(settings, "reply_poll_until_epoch", 0),
+                getattr(settings, "reply_poll_excluded_peer_id", 0),
             ),
         )
         self.store.environment = settings.app_environment

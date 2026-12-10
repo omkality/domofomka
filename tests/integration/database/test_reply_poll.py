@@ -210,6 +210,20 @@ async def test_poll_after_entrance_selection_keeps_the_reply_and_buttons(process
 
 
 @pytest.mark.asyncio
+async def test_poll_excludes_the_preview_recipient(processor: Processor) -> None:
+    """Получатель пробного поста продолжает получать обычные ответы с кодами."""
+    store = processor.store
+    assert store.reply_poll is not None
+    store.reply_poll = replace(store.reply_poll, excluded_peer_id=PEER)
+    processor.reply_poll = store.reply_poll
+    for number in range(1, 4):
+        await plan_query(processor, number)
+        await send_next_reply(processor, 100 + number)
+    assert await store.get_state(store.reply_poll.state_key(PEER)) is None
+    assert await store.claim("bot_outbox") is None
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("reason", ["expired", "not_subscribed", "old_reply", "changed_reply"])
 async def test_poll_skips_ineligible_edit(processor: Processor, reason: str) -> None:
     """Код уже отправлен, а срок, подписка или состояние сообщения запрещают патч."""

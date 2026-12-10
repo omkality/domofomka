@@ -1623,7 +1623,7 @@ class QueueStore:
             )
             if self.overload_wait_seconds and context is None and job["method"] == "send":
                 await self._record_direct_answer(conn, job, completed_at)
-            if poll_target is not None and self.reply_poll is not None and self.reply_poll.active():
+            if poll_target is not None and self.reply_poll is not None and self.reply_poll.active_for(job["peer_id"]):
                 await self._schedule_reply_poll(conn, job, self.reply_poll, poll_target)
             if poll_skipped and job["attempts"] == 1 and self.reply_poll is not None:
                 await conn.execute(

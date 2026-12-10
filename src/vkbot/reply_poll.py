@@ -14,10 +14,11 @@ class ReplyPoll:
     attachment: str
     text: str
     ends_at: int
+    excluded_peer_id: int = 0
 
-    def active(self) -> bool:
-        """Check the deadline at planning and before contacting VK."""
-        return bool(self.attachment) and time.time() < self.ends_at
+    def active_for(self, peer: int) -> bool:
+        """Check the campaign window and omit the preview recipient."""
+        return bool(self.attachment) and peer != self.excluded_peer_id and time.time() < self.ends_at
 
     def state_key(self, peer: int) -> str:
         """Keep a distinct durable receipt for each post and recipient."""
