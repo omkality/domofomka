@@ -33,6 +33,9 @@ os.environ.update(
         "DOMOFOMKA_API_HOST": "localhost",
         "DOMOFOMKA_API_PORT": "8000",
         "VK_PROXY_URL": "",
+        "REPLY_POLL_ATTACHMENT": "",
+        "REPLY_POLL_UNTIL_EPOCH": "0",
+        "REPLY_POLL_EXCLUDED_PEER_ID": "0",
         "CATALOG_DATABASE_URL": "postgresql://unused@127.0.0.1:1/unused",
         "OPENSEARCH_URL": "",
     }

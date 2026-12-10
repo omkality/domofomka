@@ -28,6 +28,9 @@ from src.vkbot.presentation import (
     selected_keyboard,
 )
 from src.vkbot.queue import QueueStore
+from src.vkbot.reply_poll import POLL_CODE_LOOKUP
+
+POLL_LOOKUP = "_reply_poll_lookup"
 
 
 class LookupUnavailable(RuntimeError):
@@ -44,6 +47,7 @@ class Processor:
         self.settings = settings
         self.store = store
         self.membership = membership
+        self.reply_poll = getattr(store, "reply_poll", None)
         self.vk = VkApi(token=settings.vk_group_token, api_version="5.199", session=RateSession(gate)).get_api()
         self.client = httpx.AsyncClient(
             verify=tls_context(), trust_env=False, limits=httpx.Limits(max_connections=1, max_keepalive_connections=1)
@@ -191,6 +195,14 @@ class Processor:
             try:
                 result = await self.lookup(message.get("text"), geo)
                 result = restrict_entrance(result, result.get("requested_entrance"))
+                lookup_id = message.get("id")
+                if (
+                    type(lookup_id) is int
+                    and lookup_id > 0
+                    and self.reply_poll is not None
+                    and self.reply_poll.active_for(peer)
+                ):
+                    result = dict(result, **{POLL_LOOKUP: lookup_id})
                 note(result=search_result(result))
                 if active():
                     from src.vkbot.telemetry import identity
@@ -290,18 +302,19 @@ class Processor:
                 entrances = list(result["data"])
                 for offset in range(0, len(entrances), INLINE_BUTTON_LIMIT):
                     subset = entrances[offset : offset + INLINE_BUTTON_LIMIT]
-                    effects.append(
-                        {
-                            "method": "send",
-                            "params": dict(
-                                base,
-                                message=building_answer(result),
-                                keyboard=inline_keyboard(subset if len(entrances) > 1 else []),
-                            ),
-                            "context": result if len(entrances) > 1 else None,
-                            "automatic_code": len(entrances) == 1,
-                        }
-                    )
+                    effect = {
+                        "method": "send",
+                        "params": dict(
+                            base,
+                            message=building_answer(result),
+                            keyboard=inline_keyboard(subset if len(entrances) > 1 else []),
+                        ),
+                        "context": result if len(entrances) > 1 else None,
+                        "automatic_code": len(entrances) == 1,
+                    }
+                    if len(entrances) == 1 and result["data"][entrances[0]] and POLL_LOOKUP in result:
+                        effect["poll_code_lookup"] = result[POLL_LOOKUP]
+                    effects.append(effect)
         await self.store.plan(job, effects)
 
     async def _callback(self, job: dict) -> None:
@@ -476,6 +489,8 @@ class Processor:
                 raise LookupUnavailable("Building lookup unavailable")
             answer = restrict_entrance(response.json(), result.get("requested_entrance"))
             answer = dict(answer, _address_choice=navigation)
+            if POLL_LOOKUP in result:
+                answer[POLL_LOOKUP] = result[POLL_LOOKUP]
             if active():
                 packet = answer.pop("_diagnostics", None)
                 if packet:
@@ -503,6 +518,8 @@ class Processor:
                     "automatic_code": len(answer.get("data", {})) == 1,
                 }
             ]
+            if len(answer.get("data", {})) == 1 and any(answer["data"].values()) and POLL_LOOKUP in answer:
+                effects[0]["poll_code_lookup"] = answer[POLL_LOOKUP]
             await self.store.plan(job, effects)
             return
         if result is None:
@@ -532,17 +549,68 @@ class Processor:
             },
             "context": result,
         }
+        if result["data"][entrance] and POLL_LOOKUP in result:
+            effect["poll_code_lookup"] = result[POLL_LOOKUP]
         await self.store.plan(job, [effect], callback_at=job["occurred_at"])
+
+    async def _deliver_reply_poll(self, job: dict, params: dict) -> None:
+        """Прикрепить пост к свежему подтверждённому ответу в текущем диалоге."""
+        poll = self.reply_poll
+        peer = job["peer_id"]
+        if poll is None or params["attachment"] != poll.attachment or not poll.active_for(peer):
+            await self.store.finish(job)
+            return
+        if await self._is_member(peer) is not True:
+            await self.store.finish(job, poll_skipped=True)
+            return
+        history = await call_vk(self.vk.messages.getHistory, peer_id=peer, count=2)
+        identity = "conversation_message_id" if "conversation_message_id" in params else "message_id"
+        message_field = "conversation_message_id" if identity == "conversation_message_id" else "id"
+        reply = next(
+            (
+                item
+                for item in history["items"]
+                if item.get(message_field) == params[identity] and item.get("from_id") == -self.store.group_id
+            ),
+            None,
+        )
+        if reply is None:
+            await self.store.finish(job, poll_skipped=True)
+            return
+        attachments = reply.get("attachments") or []
+        if reply["text"] == params["message"] and any(
+            item.get("type") == "wall" and f"wall{item['wall']['owner_id']}_{item['wall']['id']}" == poll.attachment
+            for item in attachments
+        ):
+            await self.store.finish(job)
+            return
+        suffix = "\n\n" + poll.text
+        if (
+            attachments
+            or not params["message"].endswith(suffix)
+            or reply["text"] != params["message"].removesuffix(suffix)
+        ):
+            await self.store.finish(job, poll_skipped=True)
+            return
+        if poll.active_for(peer) and await call_vk(self.vk.messages.edit, **params) != 1:
+            raise RuntimeError("VK did not confirm the poll edit")
+        await self.store.finish(job)
 
     async def deliver(self, job: dict) -> None:
         """Исполнить сохранённое действие и подтвердить его только после ответа VK."""
         params = dict(job["params"])
         if not (await self.store.renew("bot_outbox", job)):
             raise RuntimeError("Queue lease lost before dispatch")
+        if job["method"] == "poll_edit":
+            await self._deliver_reply_poll(job, params)
+            return
         if job.get("result") is None and (await self.store.outbox_geo_current(job)) is False:
             note(decision="delivery_obsolete")
             await self.store.finish(job)
             return
+        saved_context = dict(job.get("context") or {})
+        poll_code_lookup = saved_context.pop(POLL_CODE_LOOKUP, None)
+        poll_target: dict[str, int] | None = None
         if job["method"] == "send":
             # The database sequence is persistent and unique for this queue.
             if job["id"] > 2147483647:
@@ -556,18 +624,25 @@ class Processor:
                 await self.store.save_result(job, result)
             if isinstance(result, dict):
                 result = result["message_id"]
+            if type(result) is int and result > 0:
+                poll_target = {"message_id": result}
             context = None
-            if job.get("context"):
+            if saved_context:
                 messages = (await call_vk(self.vk.messages.getById, message_ids=result))["items"]
                 if not messages:
                     raise RuntimeError("Sent message not yet available")
-                context = (int(messages[0]["conversation_message_id"]), job["context"])
-            await self.store.finish(job, context)
+                context = (int(messages[0]["conversation_message_id"]), saved_context)
         elif job["method"] == "edit":
             await self.fault("vk-edit")
-            await call_vk(self.vk.messages.edit, **params)
+            result = await call_vk(self.vk.messages.edit, **params)
             await self.fault("vk-edit-after")
-            context = (int(params["conversation_message_id"]), job["context"]) if job.get("context") else None
-            await self.store.finish(job, context)
+            cmid = int(params["conversation_message_id"])
+            if result == 1:
+                poll_target = {"conversation_message_id": cmid}
+            context = (cmid, saved_context) if saved_context else None
         else:
             raise ValueError("Unsupported outbox method")
+        if poll_code_lookup is not None and poll_target is not None:
+            await self.store.finish(job, context, poll_target=poll_target)
+        else:
+            await self.store.finish(job, context)

@@ -63,7 +63,7 @@ model {
       queue = database 'Очередь и диагностика' {
         inbox = table 'bot_inbox' { description 'Уникальность (group_id,event_key), lease, число попыток, next_at и статус. Done означает завершение обработки, а не обязательно отправку.' }
         outbox = table 'bot_outbox' { description 'FK inbox_id. Уникальность (inbox_id,effect_index), параметры send/edit, результат VK, lease и повтор.' }
-        state = table 'bot_state / bot_receipts' { description 'Курсоры Long Poll и восстановления, бюджеты по пользователю, защита от повторов после очистки старой очереди.' }
+        state = table 'bot_state / bot_receipts' { description 'Курсоры Long Poll и восстановления, бюджеты и показ опроса по пользователю, защита от повторов после очистки старой очереди.' }
         context = table 'bot_message_context' { description 'PK (group_id,peer_id,conversation_message_id). Результат поиска и навигация кнопок; индекс времени очистки.' }
         diagnostics = table 'request_log / spans' { description 'Запросы, этапы поиска и сетевые попытки. Отдельный бюджет хранения; ошибка записи аналитики не отменяет рабочую транзакцию.' }
       }

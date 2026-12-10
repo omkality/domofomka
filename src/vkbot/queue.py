@@ -19,6 +19,7 @@ from psycopg.types.json import Jsonb
 from src.infrastructure.database.schema import require_schema_async
 from src.infrastructure.network import network_settings
 from src.infrastructure.telemetry import active, measured
+from src.vkbot.reply_poll import POLL_CODE_LOOKUP, POLL_MIN_SEARCHES, ReplyPoll
 
 SUBSCRIPTION_PROMPT_INTERVAL_SECONDS = 60
 SUSTAINED_MESSAGE_BURST = 6
@@ -74,6 +75,7 @@ class QueueStore:
         hint_interval_seconds: float = 0,
         muted_peers: frozenset[int] = frozenset(),
         overload_wait_seconds: float = 0,
+        reply_poll: ReplyPoll | None = None,
     ) -> None:
         """Задать сообщество, аренду заданий и отдельные лимиты пользователя."""
         if (
@@ -103,6 +105,7 @@ class QueueStore:
         self.message_rate_sustained_interval_seconds = message_rate_sustained_interval_seconds
         self.hint_interval_seconds = hint_interval_seconds
         self.overload_wait_seconds = overload_wait_seconds
+        self.reply_poll = reply_poll
         self._overload_before: float | None = None
         self._overload_until = 0.0
         self._priority_retry_at = 0.0
@@ -1316,6 +1319,9 @@ class QueueStore:
                 if effect.get("close_choices"):
                     cmid = int(effect["params"]["conversation_message_id"])
                     await self._state(conn, f"choices_closed:{job['peer_id']}:{cmid}", True)
+                context = effect.get("context")
+                if (lookup_id := effect.get("poll_code_lookup")) is not None:
+                    context = dict(context or {}, **{POLL_CODE_LOOKUP: lookup_id})
                 await conn.execute(
                     r"""
                     INSERT INTO bot_outbox (inbox_id, group_id, peer_id, effect_index, METHOD, params, context)
@@ -1330,7 +1336,7 @@ class QueueStore:
                         index,
                         effect["method"],
                         Jsonb(effect["params"]),
-                        Jsonb(effect.get("context")),
+                        Jsonb(context),
                     ),
                 )
             if callback_at is not None:
@@ -1495,7 +1501,14 @@ class QueueStore:
             )
 
     @measured("outbox.finish")
-    async def finish(self, job: dict, context: tuple[int, dict] | None = None) -> None:
+    async def finish(
+        self,
+        job: dict,
+        context: tuple[int, dict] | None = None,
+        *,
+        poll_target: dict[str, int] | None = None,
+        poll_skipped: bool = False,
+    ) -> None:
         """Завершить арендованное задание и сохранить подтверждённый результат."""
         async with self.connect() as conn:
             if self.reply_interval_seconds:
@@ -1538,9 +1551,93 @@ class QueueStore:
             )
             if self.overload_wait_seconds and context is None and job["method"] == "send":
                 await self._record_direct_answer(conn, job, completed_at)
+            if poll_target is not None and self.reply_poll is not None and self.reply_poll.active_for(job["peer_id"]):
+                await self._schedule_reply_poll(conn, job, self.reply_poll, poll_target)
+            if poll_skipped and job["attempts"] == 1 and self.reply_poll is not None:
+                await conn.execute(
+                    r"""
+                    UPDATE bot_state
+                    SET value = value - 'effect_id'
+                    WHERE group_id = %s AND name = %s AND (value ->> 'effect_id')::bigint = %s
+                    """,
+                    (self.group_id, self.reply_poll.state_key(job["peer_id"]), job["id"]),
+                )
             await self._callback_completed(conn, job["peer_id"], job["inbox_id"])
             await self._reserve_reply(conn, job["peer_id"], time.time())
             await self._observe(conn, job["inbox_id"])
+
+    async def _schedule_reply_poll(
+        self,
+        conn: psycopg.AsyncConnection[DictRow],
+        job: dict,
+        poll: ReplyPoll,
+        target: dict[str, int],
+    ) -> None:
+        """Учесть подтверждённую выдачу и закрепить пост за одним редактированием."""
+        lookup_id = job["context"][POLL_CODE_LOOKUP]
+        peer = job["peer_id"]
+        key = poll.state_key(peer)
+        await conn.execute(
+            r"""
+            INSERT INTO bot_state (group_id, name, value)
+            VALUES (%s, %s, '{}'::jsonb)
+            ON CONFLICT DO NOTHING
+            """,
+            (self.group_id, key),
+        )
+        row = await (
+            await conn.execute(
+                r"""
+                SELECT value FROM bot_state
+                WHERE group_id = %s AND name = %s
+                FOR UPDATE
+                """,
+                (self.group_id, key),
+            )
+        ).fetchone()
+        assert row is not None
+        state = row["value"]
+        params = dict(
+            target,
+            peer_id=peer,
+            message=job["params"]["message"] + "\n\n" + poll.text,
+            attachment=poll.attachment,
+            keep_forward_messages=1,
+            keep_snippets=1,
+        )
+        if "keyboard" in job["params"]:
+            params["keyboard"] = job["params"]["keyboard"]
+        if (effect_id := state.get("effect_id")) is not None:
+            await conn.execute(
+                r"""
+                UPDATE bot_outbox SET params = %s
+                WHERE id = %s AND group_id = %s AND status = 'pending' AND attempts = 0
+                """,
+                (Jsonb(params), effect_id, self.group_id),
+            )
+            return
+        lookups = state.get("lookups", [])
+        if len(lookups) < POLL_MIN_SEARCHES:
+            if lookup_id in lookups:
+                return
+            lookups.append(lookup_id)
+            if len(lookups) < POLL_MIN_SEARCHES:
+                await self._state(conn, key, {"lookups": lookups})
+                return
+        effect = await (
+            await conn.execute(
+                r"""
+                INSERT INTO bot_outbox (inbox_id, group_id, peer_id, effect_index, method, params)
+                SELECT %s, %s, %s, max(effect_index) + 1, 'poll_edit', %s
+                FROM bot_outbox
+                WHERE inbox_id = %s
+                RETURNING id
+                """,
+                (job["inbox_id"], self.group_id, peer, Jsonb(params), job["inbox_id"]),
+            )
+        ).fetchone()
+        assert effect is not None
+        await self._state(conn, key, {"lookups": lookups, "effect_id": effect["id"]})
 
     async def _record_direct_answer(self, conn: psycopg.AsyncConnection[DictRow], job: dict, now: float) -> None:
         """Учесть подтверждённый адресный ответ, у которого нет контекста кнопок."""
@@ -1725,6 +1822,7 @@ class QueueStore:
                 (Jsonb(time.time() + geo_max_age), self.group_id),
             )
             for table in ("bot_inbox", "bot_outbox"):
+                eligible = "AND method <> 'poll_edit'" if table == "bot_outbox" else ""
                 await conn.execute(
                     rf"""
                     UPDATE {table}
@@ -1735,6 +1833,7 @@ class QueueStore:
                     WHERE
                       group_id = %s
                       AND status = 'failed'
+                      {eligible}
                     """,
                     (self.group_id,),
                 )
