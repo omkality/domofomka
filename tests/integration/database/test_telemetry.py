@@ -182,11 +182,11 @@ def test_vk_attempts_record_proxy_switch_and_provider_error(monkeypatch):
     proxy_health.routes.clear()
 
 
-def incoming(store):
+def incoming(store, vk_id: int = 1):
     return event_record(
         store.group_id,
         "message_new",
-        {"message": {"id": 1, "peer_id": 10, "from_id": 10, "text": "query", "date": time.time()}},
+        {"message": {"id": vk_id, "peer_id": 10, "from_id": 10, "text": "query", "date": time.time()}},
     )
 
 
@@ -312,8 +312,7 @@ async def test_full_budget_replaces_old_completed_diagnostics_without_removing_q
     async with store.connect() as conn:
         used = await database.budget_used(conn, store.group_id)
     monkeypatch.setattr(settings, "telemetry_max_storage_bytes", used + 2000)
-    second = incoming(store)
-    second["event_key"] += ":second"
+    second = incoming(store, vk_id=2)
     assert (await store.ingest([second])) == 1
     async with store.connect() as conn:
         assert not (
@@ -353,8 +352,7 @@ async def test_budget_never_evicts_diagnostics_of_unfinished_work(observed_store
         await conn.execute("UPDATE request_log SET updated_at=to_timestamp(1) WHERE id=%s", (original,))
     assert (await database.maintain(store, 10))["requests_removed"] == 0
     monkeypatch.setattr(settings, "telemetry_max_storage_bytes", 4000)
-    second = incoming(store)
-    second["event_key"] += ":second"
+    second = incoming(store, vk_id=2)
     assert (await store.ingest([second])) == 1
     async with store.connect() as conn:
         assert await (await conn.execute("SELECT id FROM request_log WHERE id=%s", (original,))).fetchone()

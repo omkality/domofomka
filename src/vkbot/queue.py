@@ -19,11 +19,39 @@ from psycopg.types.json import Jsonb
 from src.infrastructure.database.schema import require_schema_async
 from src.infrastructure.network import network_settings
 from src.infrastructure.telemetry import active, measured
+from src.vkbot.identity import message_event_keys
 from src.vkbot.reply_poll import POLL_CODE_LOOKUP, POLL_MIN_SEARCHES, ReplyPoll
 
 SUBSCRIPTION_PROMPT_INTERVAL_SECONDS = 60
 SUSTAINED_MESSAGE_BURST = 6
 QUEUE_CONTENTION_SECONDS = 3
+
+GEO_SUPERSEDED_SQL = r"""
+EXISTS (
+  SELECT 1
+  FROM bot_inbox AS newer
+  CROSS JOIN LATERAL (
+    SELECT
+      (newer.payload #>> '{message,conversation_message_id}')::bigint AS newer_cmid,
+      (retry.payload #>> '{message,conversation_message_id}')::bigint AS retry_cmid,
+      (newer.payload #>> '{message,id}')::bigint AS newer_id,
+      (retry.payload #>> '{message,id}')::bigint AS retry_id
+  ) AS vk
+  WHERE newer.group_id = retry.group_id
+    AND newer.peer_id = retry.peer_id
+    AND newer.kind = 'message_new'
+    AND (
+      newer.occurred_at > retry.occurred_at
+      OR (
+        newer.occurred_at = retry.occurred_at
+        AND CASE
+          WHEN vk.newer_cmid > 0 AND vk.retry_cmid > 0 THEN vk.newer_cmid > vk.retry_cmid
+          ELSE vk.newer_id > 0 AND vk.retry_id > 0 AND vk.newer_id > vk.retry_id
+        END
+      )
+    )
+)
+"""
 
 
 def event_record(group_id: int, kind: str, obj: dict, now: float | None = None) -> dict:
@@ -710,6 +738,105 @@ class QueueStore:
         ).fetchall()
         return sorted(rows, key=lambda row: row["id"])
 
+    async def _stored_message_keys(self, conn: psycopg.AsyncConnection[DictRow], keys: list[str]) -> set[str]:
+        """Найти ключи порции в активной истории очереди и в квитанциях."""
+        rows = await (
+            await conn.execute(
+                r"""
+                SELECT event_key FROM bot_inbox WHERE group_id = %s AND event_key = ANY(%s)
+                UNION
+                SELECT event_key FROM bot_receipts WHERE group_id = %s AND event_key = ANY(%s)
+                """,
+                (self.group_id, keys, self.group_id, keys),
+            )
+        ).fetchall()
+        return {row["event_key"] for row in rows}
+
+    async def _legacy_message_keys(
+        self, conn: psycopg.AsyncConnection[DictRow], candidates: list[tuple[int, str]]
+    ) -> set[str]:
+        """Найти глобальный ID в сохранённых сообщениях, записанных под ключом CMID."""
+        if not candidates:
+            return set()
+        peers, vk_ids = zip(*candidates, strict=True)
+        rows = await (
+            await conn.execute(
+                r"""
+                SELECT candidate.peer_id, candidate.vk_id
+                FROM unnest(%s::bigint[], %s::text[]) AS candidate(peer_id, vk_id)
+                WHERE EXISTS (
+                  SELECT 1
+                  FROM bot_inbox AS i
+                  WHERE i.group_id = %s
+                    AND i.peer_id = candidate.peer_id
+                    AND i.kind = 'message_new'
+                    AND jsonb_typeof(i.payload #> '{message,id}') = 'number'
+                    AND i.payload #>> '{message,id}' = candidate.vk_id
+                )
+                """,
+                (list(peers), list(vk_ids), self.group_id),
+            )
+        ).fetchall()
+        return {f"message:{row['peer_id']}:id:{row['vk_id']}" for row in rows}
+
+    async def _deduplicate_messages(
+        self, conn: psycopg.AsyncConnection[DictRow], records: list[dict]
+    ) -> tuple[list[dict], set[str]]:
+        """Связать известные варианты ключа до пакетной записи первого события."""
+        related: dict[str, set[str]] = {}
+        global_only: dict[str, tuple[int, str]] = {}
+        for record in records:
+            if record["kind"] != "message_new":
+                continue
+            peer = record["peer_id"]
+            message = record["payload"].get("message", {})
+            key = record["event_key"]
+            keys = message_event_keys(peer, message)
+            keys.add(key)
+            for alias in keys:
+                related.setdefault(alias, set()).update(keys)
+            vk_id = message.get("id")
+            if (
+                isinstance(vk_id, int)
+                and not isinstance(vk_id, bool)
+                and vk_id > 0
+                and keys == {f"message:{peer}:id:{vk_id}"}
+            ):
+                global_only[key] = (peer, str(vk_id))
+        if not related:
+            return records, set()
+
+        known = await self._stored_message_keys(conn, sorted(related))
+        receipts = await self._legacy_message_keys(
+            conn, [candidate for key, candidate in global_only.items() if key not in known and len(related[key]) == 1]
+        )
+        known.update(receipts)
+        accepted = []
+        for record in records:
+            key = record["event_key"]
+            aliases = related.get(key)
+            if aliases is None:
+                accepted.append(record)
+                continue
+            if known.isdisjoint(aliases):
+                accepted.append(record)
+                receipts.update(aliases - {key})
+            else:
+                receipts.update(aliases - known)
+            known.update(aliases)
+        return accepted, receipts
+
+    async def _store_receipts(self, conn: psycopg.AsyncConnection[DictRow], keys: set[str]) -> None:
+        """Сохранить квитанции одной операцией внутри транзакции очереди."""
+        if keys:
+            await conn.execute(
+                r"""
+                INSERT INTO bot_receipts (group_id, event_key)
+                SELECT %s, unnest(%s::text[]) ON CONFLICT DO NOTHING
+                """,
+                (self.group_id, sorted(keys)),
+            )
+
     async def _trim_incoming(self, conn: psycopg.AsyncConnection[DictRow], peers: list[int]) -> None:
         """Проверить хвост порции только для диалогов с несколькими ожидающими строками."""
         if self.max_pending_messages_per_peer is None:
@@ -744,19 +871,23 @@ class QueueStore:
     ) -> int:
         """Атомарно сохранить новые события, квитанции подавления и курсор Long Poll."""
         accepted = []
-        muted_keys = []
+        muted_keys: set[str] = set()
         for record in records:
             assert record["group_id"] == self.group_id
             if record["peer_id"] in self.muted_peers:
-                muted_keys.append(record["event_key"])
+                muted_keys.add(record["event_key"])
+                if record["kind"] == "message_new":
+                    muted_keys.update(message_event_keys(record["peer_id"], record["payload"]["message"]))
             else:
                 accepted.append(record)
 
         async with self.connect() as conn:
             # Serializes receipt compaction with both collector and history replay.
             await self._queue_lock(conn)
-            rows = await self._insert_inbox(conn, accepted)
-            newest_by_peer = {}
+            distinct, alias_receipts = await self._deduplicate_messages(conn, accepted)
+            rows = await self._insert_inbox(conn, distinct)
+            await self._store_receipts(conn, muted_keys | alias_receipts)
+            message_peers = set()
             pending_observations = []
             other_observations = []
             for row in rows:
@@ -780,7 +911,7 @@ class QueueStore:
                             (safe_error(exc), row["id"]),
                         )
                 if row["kind"] == "message_new":
-                    newest_by_peer[row["peer_id"]] = row["id"]
+                    message_peers.add(row["peer_id"])
                 if row["status"] == "done":
                     await conn.execute(
                         r"""
@@ -795,17 +926,16 @@ class QueueStore:
                         pending_observations.append(row)
                     else:
                         other_observations.append(row["id"])
-            if newest_by_peer:
+            if message_peers:
                 await conn.execute(
-                    r"""
-                    UPDATE bot_inbox AS previous
+                    rf"""
+                    UPDATE bot_inbox AS retry
                     SET status = 'done', completed_at = %s
-                    FROM unnest(%s::bigint[], %s::bigint[]) AS latest(peer_id, id)
-                    WHERE previous.group_id = %s AND previous.peer_id = latest.peer_id
-                      AND previous.kind = 'geo_retry' AND previous.status IN ('deferred', 'failed')
-                      AND previous.id < latest.id
+                    WHERE retry.group_id = %s AND retry.peer_id = ANY(%s)
+                      AND retry.kind = 'geo_retry' AND retry.status IN ('deferred', 'failed')
+                      AND {GEO_SUPERSEDED_SQL}
                     """,
-                    (time.time(), list(newest_by_peer), list(newest_by_peer.values()), self.group_id),
+                    (time.time(), self.group_id, sorted(message_peers)),
                 )
             for inbox_id in other_observations:
                 await self._observe(conn, inbox_id)
@@ -815,15 +945,7 @@ class QueueStore:
                 if not await register_incoming(conn, self.group_id, pending_observations, self.environment):
                     for row in pending_observations:
                         await self._observe(conn, row["id"])
-            if muted_keys:
-                await conn.execute(
-                    r"""
-                    INSERT INTO bot_receipts (group_id, event_key)
-                    SELECT %s, unnest(%s::text[]) ON CONFLICT DO NOTHING
-                    """,
-                    (self.group_id, muted_keys),
-                )
-            await self._trim_incoming(conn, list(newest_by_peer))
+            await self._trim_incoming(conn, sorted(message_peers))
             if cursor is not None:
                 await self._state(conn, "longpoll_ts", str(cursor))
         return len(rows)
@@ -1132,26 +1254,16 @@ class QueueStore:
                 await self._queue_lock(conn)
             if table == "bot_inbox":
                 await conn.execute(
-                    r"""
-                    UPDATE bot_inbox i
+                    rf"""
+                    UPDATE bot_inbox AS retry
                     SET
                       status = 'done',
                       completed_at = %s
                     WHERE
-                      i.group_id = %s
-                      AND i.status = 'deferred'
-                      AND EXISTS
-                      (
-                        SELECT
-                          1
-                        FROM
-                          bot_inbox AS newer
-                        WHERE
-                          newer.group_id = i.group_id
-                          AND newer.peer_id = i.peer_id
-                          AND newer.kind = 'message_new'
-                          AND newer.id > (i.payload ->> '_geo_source_id')::bigint
-                      )
+                      retry.group_id = %s
+                      AND retry.kind = 'geo_retry'
+                      AND retry.status = 'deferred'
+                      AND {GEO_SUPERSEDED_SQL}
                     """,
                     (now, self.group_id),
                 )
@@ -1263,7 +1375,7 @@ class QueueStore:
             if self.max_pending_messages_per_peer is not None or self.hint_interval_seconds:
                 await self._queue_lock(conn)
             await self._owned(conn, "bot_inbox", job)
-            if job["kind"] == "geo_retry" and (await self._geo_superseded(conn, job["peer_id"], job["payload"])):
+            if job["kind"] == "geo_retry" and (await self._geo_superseded(conn, job["id"])):
                 effects = []
             if any(effect.get("automatic_code") for effect in effects):
                 await conn.execute(
@@ -1360,63 +1472,25 @@ class QueueStore:
             await self._observe(conn, job["id"])
             await self._trim_pending(conn, job["peer_id"])
 
-    async def _geo_current(self, conn: psycopg.AsyncConnection[DictRow], peer: int, payload: dict) -> bool:
-        """Проверить актуальность геозапроса внутри рабочей транзакции."""
-        if time.time() >= payload["_geo_deadline"]:
-            return False
-        return not (
-            await (
-                await conn.execute(
-                    r"""
-            SELECT
-              1
-            FROM
-              bot_inbox
-            WHERE
-              group_id = %s
-              AND peer_id = %s
-              AND kind = 'message_new'
-              AND id > %s
-            LIMIT
-              1
-            """,
-                    (self.group_id, peer, payload["_geo_source_id"]),
-                )
-            ).fetchone()
-        )
-
     async def geo_retry_current(self, job: dict) -> bool:
         """Проверить, не заменён ли отложенный геозапрос новым сообщением."""
+        if time.time() >= job["payload"]["_geo_deadline"]:
+            return False
         async with self.connect() as conn:
-            return await self._geo_current(conn, job["peer_id"], job["payload"])
+            return not await self._geo_superseded(conn, job["id"])
 
     async def outbox_geo_current(self, job: dict) -> bool:
         """Не допустить доставку устаревшего ответа на геометку."""
         async with self.connect() as conn:
-            parent = await (
-                await conn.execute(
-                    r"""
-                SELECT
-                  kind,
-                  payload
-                FROM
-                  bot_inbox
-                WHERE
-                  group_id = %s AND id = %s
-                """,
-                    (self.group_id, job["inbox_id"]),
-                )
-            ).fetchone()
-            return parent["kind"] != "geo_retry" or not (
-                await self._geo_superseded(conn, job["peer_id"], parent["payload"])
-            )
+            return not await self._geo_superseded(conn, job["inbox_id"])
 
     async def defer_geo_retry(self, job: dict, delay: float) -> None:
         """Сохранить ограниченный повтор геолокации без блокировки нового текста."""
         async with self.connect() as conn:
             await self._owned(conn, "bot_inbox", job)
-            current = await self._geo_current(conn, job["peer_id"], job["payload"])
-            expired = not current and not (await self._geo_superseded(conn, job["peer_id"], job["payload"]))
+            superseded = await self._geo_superseded(conn, job["id"])
+            expired = not superseded and time.time() >= job["payload"]["_geo_deadline"]
+            current = not superseded and not expired
             await conn.execute(
                 r"""
                 UPDATE bot_inbox
@@ -1440,25 +1514,23 @@ class QueueStore:
             )
             await self._observe(conn, job["id"])
 
-    async def _geo_superseded(self, conn: psycopg.AsyncConnection[DictRow], peer: int, payload: dict) -> bool:
+    async def _geo_superseded(self, conn: psycopg.AsyncConnection[DictRow], retry_id: int) -> bool:
         """Проверить замену геометки более новым пользовательским запросом."""
         return bool(
             await (
                 await conn.execute(
-                    r"""
+                    rf"""
             SELECT
               1
             FROM
-              bot_inbox
+              bot_inbox AS retry
             WHERE
-              group_id = %s
-              AND peer_id = %s
-              AND kind = 'message_new'
-              AND id > %s
-            LIMIT
-              1
+              retry.group_id = %s
+              AND retry.id = %s
+              AND retry.kind = 'geo_retry'
+              AND {GEO_SUPERSEDED_SQL}
             """,
-                    (self.group_id, peer, payload["_geo_source_id"]),
+                    (self.group_id, retry_id),
                 )
             ).fetchone()
         )
