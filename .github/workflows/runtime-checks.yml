@@ -1,0 +1,111 @@
+name: Runtime checks
+on:
+  workflow_call:
+    inputs:
+      publish:
+        type: boolean
+        required: true
+    outputs:
+      images:
+        value: ${{ jobs.runtime.outputs.images }}
+
+jobs:
+  runtime:
+    name: runtime
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    concurrency:
+      group: runtime-${{ inputs.publish && github.sha || github.ref }}
+      cancel-in-progress: false
+      queue: max
+    outputs:
+      images: ${{ steps.receipt.outputs.images }}
+    env:
+      API_HOST: localhost
+      API_PORT: '8000'
+      DB_NAME: unused-test.db
+      DADATA_TOKEN: unused-test-token
+      VK_GROUP_TOKEN: unused-test-token
+      VK_GROUP_ID: '223949627'
+      EXPECTED_VK_GROUP_ID: '223949627'
+      QUEUE_DATABASE_URL: postgresql://unused
+      ANTI_SPAM_TIME: '2'
+      OUTBOX_PEER_MIN_INTERVAL_SECONDS: '2'
+      DOMOFOMKA_API_HOST: localhost
+      DOMOFOMKA_API_PORT: '8000'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Authenticate to GHCR
+        if: inputs.publish
+        env:
+          GHCR_TOKEN: ${{ github.token }}
+        run: printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+      - name: Find a previous verification of this commit
+        if: inputs.publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python -m tools.operations.ci_release lookup
+      - name: Verify the recorded images are still available
+        id: reuse
+        if: inputs.publish
+        run: python -m tools.operations.ci_image_refs reuse
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        if: steps.reuse.outputs.ready != 'true'
+        with:
+          version: '0.13.7'
+          python-version: '3.12.16'
+      - if: steps.reuse.outputs.ready != 'true'
+        run: uv sync --frozen --all-groups
+      - name: Audit locked runtime dependencies
+        if: steps.reuse.outputs.ready != 'true'
+        run: |
+          uv export --quiet --frozen --no-dev --group api --group vkbot --group migrations --no-emit-project --output-file "$RUNNER_TEMP/runtime-requirements.txt"
+          uv run --frozen pip-audit --require-hashes --disable-pip -r "$RUNNER_TEMP/runtime-requirements.txt"
+      - name: Check code, SQL and explicit environment configuration
+        if: steps.reuse.outputs.ready != 'true'
+        run: |
+          uv run --frozen --all-groups ruff check --no-cache src tests tools ops
+          uv run --frozen --all-groups black --check src tests tools ops
+          uv run --frozen --all-groups mypy --config-file=mypy.ini src tools ops tests/fixtures tests/conftest.py
+          uv run --frozen --all-groups sqlfluff lint src/infrastructure/database --disable-progress-bar
+          uv run --frozen --all-groups python -m tools.configuration.environment --check-examples
+      - name: Prepare the exact images under test
+        id: candidates
+        if: steps.reuse.outputs.ready != 'true'
+        env:
+          PUBLISH_IMAGES: ${{ inputs.publish }}
+        run: python -m tools.operations.ci_image_refs prepare
+      - name: Test with runtime images and Testcontainers PostgreSQL
+        if: steps.reuse.outputs.ready != 'true'
+        env:
+          TEST_API_IMAGE: ${{ steps.candidates.outputs.api }}
+          TEST_VKBOT_IMAGE: ${{ steps.candidates.outputs.bot }}
+        run: uv run --frozen --all-groups python -m pytest -q -n 4 -p no:cacheprovider --junitxml=ci-pytest.xml
+      - name: Check runtime imports and least privilege
+        if: steps.reuse.outputs.ready != 'true'
+        env:
+          TEST_API_IMAGE: ${{ steps.candidates.outputs.api }}
+          TEST_VKBOT_IMAGE: ${{ steps.candidates.outputs.bot }}
+        run: |
+          docker run --rm -i --network none --read-only --tmpfs /tmp:size=16m --cap-drop ALL --security-opt no-new-privileges -e API_HOST -e API_PORT -e DB_NAME -e DADATA_TOKEN "$TEST_API_IMAGE" python - api < tools/operations/check_runtime_image.py
+          docker run --rm -i --network none --read-only --tmpfs /tmp:size=16m --cap-drop ALL --security-opt no-new-privileges -e VK_GROUP_TOKEN -e VK_GROUP_ID -e EXPECTED_VK_GROUP_ID -e QUEUE_DATABASE_URL -e ANTI_SPAM_TIME -e DOMOFOMKA_API_HOST -e DOMOFOMKA_API_PORT "$TEST_VKBOT_IMAGE" python - vkbot < tools/operations/check_runtime_image.py
+      - name: Publish and verify the tested image IDs
+        if: inputs.publish && steps.reuse.outputs.ready != 'true'
+        run: python -m tools.operations.ci_image_refs publish
+      - name: Keep verification metadata
+        if: inputs.publish
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: verified-images-${{ github.sha }}-${{ github.run_attempt }}
+          path: verified-images.json
+          retention-days: 90
+          if-no-files-found: error
+      - name: Export verified images for deployment
+        id: receipt
+        if: inputs.publish
+        run: printf 'images=%s\n' "$(cat verified-images.json)" >> "$GITHUB_OUTPUT"
+      - name: End GHCR session
+        if: always() && inputs.publish
+        run: docker logout ghcr.io

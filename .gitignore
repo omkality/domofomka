@@ -19,3 +19,6 @@ test_main.http
 /.ci/
 /docs/src/generated/
 /release.json
+/verified-images.json
+/ci-image-candidates.json
+/ci-pytest.xml

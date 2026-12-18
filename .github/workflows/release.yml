@@ -1,0 +1,62 @@
+name: Release and maintenance
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: Target environment
+        type: choice
+        options: [dev, prod]
+        default: dev
+        required: true
+      operation:
+        description: Deploy on dev, release on prod, or run maintenance
+        type: choice
+        options: [deploy, release, latency-snapshot, optimize-catalog]
+        default: deploy
+        required: true
+      latency_followup:
+        description: Sample live latency after a successful rollout
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    permissions:
+      actions: read
+      contents: read
+      packages: read
+    uses: ./.github/workflows/deployment.yml
+    with:
+      environment: ${{ inputs.environment }}
+      operation: ${{ inputs.operation }}
+      latency_followup: ${{ inputs.latency_followup }}
+    secrets: inherit
+
+  publish:
+    needs: deploy
+    if: success() && inputs.environment == 'prod' && inputs.operation == 'release'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: write
+      contents: write
+    concurrency:
+      group: publish-prod-release
+      cancel-in-progress: false
+      queue: max
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Publish the successfully deployed version
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DEPLOYED_MANIFEST: ${{ needs.deploy.outputs.deployed }}
+        run: python -m tools.operations.ci_release publish
+      - name: Refresh GitHub Pages for the published version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python -m tools.operations.ci_release refresh-docs
