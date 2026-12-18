@@ -146,7 +146,8 @@ jobs:
           fi
 
   dev-deploy:
-    needs: [policy, docs, tests, trusted-runtime]
+    # The tests summary also depends on the PR-only job, which is skipped on push.
+    needs: [policy, docs, trusted-runtime]
     if: github.event_name == 'push' && github.ref == 'refs/heads/dev' && needs.policy.outputs.runtime == 'true'
     permissions:
       actions: read
