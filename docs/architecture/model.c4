@@ -21,10 +21,10 @@ model {
     description 'Необязательный маршрут к VK и DaData. CONNECT без расшифровки HTTPS; при ошибке подключения используется прямой маршрут.'
   }
   actions = external 'GitHub Actions и GHCR' {
-    description 'Проверяет код и документацию, собирает образы и разворачивает приложения. Ручной режим может прочитать агрегаты задержек текущего выпуска.'
+    description 'CI тестирует образы API и бота и сохраняет digest для точного SHA. Dev разворачивается автоматически. Prod требует ручного подтверждения, после успешного деплоя публикуется GitHub Release.'
   }
   documentation = external 'Документация GitHub Pages' {
-    description 'Публичный статический сайт Astro/Starlight и LikeC4. Проверенная сборка публикуется после push dev; ресурсы VDS не используются.'
+    description 'Публичный статический сайт Astro/Starlight и LikeC4. Публикует проверенную сборку после push dev и обновляет историю после выпуска GitHub Release.'
   }
 
   domofomka = system 'domofomka' {
@@ -102,8 +102,8 @@ model {
   maintainer -> actions 'Изменение dev'
   actions -> documentation 'Проверенный статический сайт'
   maintainer -> documentation 'Читает статьи и схемы'
-  actions -> domofomka.api 'Проверенный образ'
-  actions -> domofomka.bot 'Проверенный образ'
+  actions -> domofomka.api 'Проверенный образ API по digest'
+  actions -> domofomka.bot 'Проверенный образ VK-бота по digest'
   domofomka.postgres.catalog.buildings -> domofomka.postgres.catalog.entrances '1 : N'
   domofomka.postgres.catalog.entrances -> domofomka.postgres.catalog.codes '1 : N'
   domofomka.postgres.catalog.sources -> domofomka.postgres.catalog.codes '1 : N'

@@ -1,58 +1,37 @@
-name: CI and deploy
+name: Domofomka CI
 on:
   push:
     branches: [dev, master]
   pull_request:
   workflow_dispatch:
-    inputs:
-      environment:
-        description: Environment (prod requires an approved master release)
-        type: choice
-        options: [dev, prod]
-        default: dev
-        required: true
-      optimize_catalog:
-        description: Order dev catalog streets to reduce disk reads (one-time maintenance)
-        type: boolean
-        default: false
-      latency_snapshot:
-        description: Print aggregate queue and latency metrics without switching the application
-        type: boolean
-        default: false
-      latency_followup:
-        description: Sample live latency 45 seconds after a successful rollout
-        type: boolean
-        default: false
+
 permissions:
   contents: read
+
 jobs:
   policy:
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      deployments: read
+    outputs:
+      runtime: ${{ steps.scope.outputs.runtime }}
     steps:
-      - name: Validate deployment request
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Determine checks for this revision
+        id: scope
         env:
-          EVENT: ${{ github.event_name }}
-          REF: ${{ github.ref }}
-          TARGET: ${{ inputs.environment }}
-          PROD_ENABLED: ${{ vars.PROD_DEPLOY_ENABLED }}
-          OPTIMIZE_CATALOG: ${{ inputs.optimize_catalog }}
-          LATENCY_SNAPSHOT: ${{ inputs.latency_snapshot }}
-          LATENCY_FOLLOWUP: ${{ inputs.latency_followup }}
-        run: |
-          if [ "$EVENT" = workflow_dispatch ]; then
-            if [ "$OPTIMIZE_CATALOG" = true ]; then test "$TARGET" = dev; fi
-            if [ "$LATENCY_SNAPSHOT" = true ]; then test "$OPTIMIZE_CATALOG" != true; fi
-            if [ "$LATENCY_FOLLOWUP" = true ]; then
-              test "$LATENCY_SNAPSHOT" != true
-              test "$OPTIMIZE_CATALOG" != true
-            fi
-            if [ "$TARGET" = dev ]; then test "$REF" = refs/heads/dev;
-            else test "$REF" = refs/heads/master && test "$PROD_ENABLED" = true; fi
-          fi
+          GH_TOKEN: ${{ github.token }}
+        run: python -m tools.operations.ci_release classify
+
   docs:
     needs: policy
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    outputs:
+      pages_artifact: ${{ steps.pages_input.outputs.name }}
     permissions:
       contents: read
       pages: read
@@ -63,6 +42,8 @@ jobs:
       GITHUB_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: '22.23.4'
@@ -80,23 +61,30 @@ jobs:
       - name: Validate LikeC4 and build the static documentation
         working-directory: docs
         run: npm run build
-      - name: Save static documentation without deploying another VDS service
+      - name: Save static documentation
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: documentation-${{ github.sha }}
+          name: documentation-${{ github.sha }}-${{ github.run_attempt }}
           path: docs/dist
           retention-days: 14
+      - name: Name the Pages artifact for this attempt
+        if: github.event_name == 'push' && github.ref == 'refs/heads/dev'
+        id: pages_input
+        run: printf 'name=github-pages-%s\n' "$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
       - name: Prepare the checked site for GitHub Pages
         if: github.event_name == 'push' && github.ref == 'refs/heads/dev'
         uses: actions/upload-pages-artifact@7b1f4a764d45c48632c6b24a0339c27f5614fb0b # v4
         with:
+          name: ${{ steps.pages_input.outputs.name }}
           path: docs/dist
+
   pages:
     needs: docs
     if: github.event_name == 'push' && github.ref == 'refs/heads/dev'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
+      contents: read
       pages: write
       id-token: write
     environment:
@@ -106,141 +94,68 @@ jobs:
       group: documentation-pages
       cancel-in-progress: false
     steps:
+      - name: Reject outdated documentation
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/dev" --jq .object.sha)" = "$GITHUB_SHA"
       - name: Publish the checked static documentation
         id: deployment
         uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e # v4
-  tests:
+        with:
+          artifact_name: ${{ needs.docs.outputs.pages_artifact }}
+
+  pr-runtime:
     needs: policy
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    if: github.event_name == 'pull_request' && needs.policy.outputs.runtime == 'true'
     permissions:
+      contents: read
+    uses: ./.github/workflows/runtime-checks.yml
+    with:
+      publish: false
+
+  trusted-runtime:
+    needs: policy
+    if: github.event_name != 'pull_request' && needs.policy.outputs.runtime == 'true'
+    permissions:
+      actions: read
       contents: read
       packages: write
-    outputs:
-      api: ${{ steps.images.outputs.api }}
-      bot: ${{ steps.images.outputs.bot }}
-      api_bytes: ${{ steps.images.outputs.api_bytes }}
-      bot_bytes: ${{ steps.images.outputs.bot_bytes }}
-    env:
-      API_HOST: localhost
-      API_PORT: '8000'
-      DB_NAME: unused-test.db
-      DADATA_TOKEN: unused-test-token
-      VK_GROUP_TOKEN: unused-test-token
-      VK_GROUP_ID: '223949627'
-      EXPECTED_VK_GROUP_ID: '223949627'
-      QUEUE_DATABASE_URL: postgresql://unused
-      ANTI_SPAM_TIME: '2'
-      OUTBOX_PEER_MIN_INTERVAL_SECONDS: '2'
-      DOMOFOMKA_API_HOST: localhost
-      DOMOFOMKA_API_PORT: '8000'
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
-        with:
-          version: '0.13.7'
-          python-version: '3.12.16'
-      - run: uv sync --frozen --all-groups
-      - name: Audit locked runtime dependencies
-        run: |
-          uv export --frozen --no-dev --group api --group vkbot --group migrations --no-emit-project --output-file "$RUNNER_TEMP/runtime-requirements.txt"
-          uv run --frozen pip-audit --require-hashes --disable-pip -r "$RUNNER_TEMP/runtime-requirements.txt"
-      - run: uv run --frozen --all-groups ruff check --no-cache src tests tools ops
-      - name: Check code, SQL and explicit environment configuration
-        run: |
-          uv run --frozen --all-groups black --check src tests tools ops
-          uv run --frozen --all-groups mypy --config-file=mypy.ini src tools ops tests/fixtures tests/conftest.py
-          uv run --frozen --all-groups sqlfluff lint src/infrastructure/database --disable-progress-bar
-          uv run --frozen --all-groups python -m tools.configuration.environment --check-examples
-      - name: Build runtime images without development dependencies
-        run: |
-          docker build --label org.opencontainers.image.source=https://github.com/omkality/domofomka --label org.opencontainers.image.revision="$GITHUB_SHA" -t domofomka-api-check -f Dockerfile.api .
-          docker build --label org.opencontainers.image.source=https://github.com/omkality/domofomka --label org.opencontainers.image.revision="$GITHUB_SHA" -t domofomka-bot-check -f Dockerfile.vkbot .
-      - name: Test with the production images and Testcontainers PostgreSQL
-        env:
-          TEST_API_IMAGE: domofomka-api-check
-          TEST_VKBOT_IMAGE: domofomka-bot-check
-        run: uv run --frozen --all-groups python -m pytest -q -n 4 -p no:cacheprovider
-      - name: Check runtime imports and least privilege
-        run: |
-          docker run --rm -i --network none --read-only --tmpfs /tmp:size=16m --cap-drop ALL --security-opt no-new-privileges -e API_HOST -e API_PORT -e DB_NAME -e DADATA_TOKEN domofomka-api-check python - api < tools/operations/check_runtime_image.py
-          docker run --rm -i --network none --read-only --tmpfs /tmp:size=16m --cap-drop ALL --security-opt no-new-privileges -e VK_GROUP_TOKEN -e VK_GROUP_ID -e EXPECTED_VK_GROUP_ID -e QUEUE_DATABASE_URL -e ANTI_SPAM_TIME -e DOMOFOMKA_API_HOST -e DOMOFOMKA_API_PORT domofomka-bot-check python - vkbot < tools/operations/check_runtime_image.py
-      - name: Publish the tested images
-        id: images
-        if: github.event_name != 'pull_request'
-        env:
-          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-          api="ghcr.io/omkality/domofomka-api:sha-$GITHUB_SHA"
-          bot="ghcr.io/omkality/domofomka-vkbot:sha-$GITHUB_SHA"
-          docker tag domofomka-api-check "$api"
-          docker tag domofomka-bot-check "$bot"
-          # Первое создание пакета и публикация manifest могут временно отказывать.
-          for image in "$api" "$bot"; do
-            for attempt in 1 2 3; do
-              if docker push "$image"; then break; fi
-              test "$attempt" -lt 3
-              sleep "$((attempt * 3))"
-            done
-          done
-          python tools/operations/ci_image_refs.py
-          docker logout ghcr.io
-  deploy:
-    needs: [tests, docs]
-    if: >-
-      github.event_name != 'pull_request' &&
-      (github.ref == 'refs/heads/dev' ||
-      (github.event_name == 'workflow_dispatch' && inputs.environment == 'prod'))
+    uses: ./.github/workflows/runtime-checks.yml
+    with:
+      publish: true
+
+  tests:
+    needs: [policy, pr-runtime, trusted-runtime]
+    if: always()
     runs-on: ubuntu-24.04
-    timeout-minutes: 12
-    environment: ${{ github.ref == 'refs/heads/dev' && 'dev' || 'prod' }}
-    concurrency:
-      group: deploy-${{ github.ref == 'refs/heads/dev' && 'dev' || 'prod' }}
-      cancel-in-progress: false
+    steps:
+      - name: Require the appropriate runtime checks
+        env:
+          POLICY: ${{ needs.policy.result }}
+          RUNTIME: ${{ needs.policy.outputs.runtime }}
+          PR: ${{ needs.pr-runtime.result }}
+          TRUSTED: ${{ needs.trusted-runtime.result }}
+        run: |
+          test "$POLICY" = success
+          if [ "$RUNTIME" = false ]; then
+            echo "Documentation-only change"
+          elif [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            test "$PR" = success
+          else
+            test "$TRUSTED" = success
+          fi
+
+  dev-deploy:
+    # The tests summary also depends on the PR-only job, which is skipped on push.
+    needs: [policy, docs, trusted-runtime]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/dev' && needs.policy.outputs.runtime == 'true'
     permissions:
+      actions: read
       contents: read
       packages: read
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Install environment SSH credentials
-        env:
-          KEY: ${{ secrets.DEPLOY_SSH_KEY }}
-          HOST_KEYS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
-        run: |
-          umask 077
-          printf '%s\n' "$KEY" > "$RUNNER_TEMP/deploy-key"
-          printf '%s\n' "$HOST_KEYS" > "$RUNNER_TEMP/deploy-hosts"
-          test -s "$RUNNER_TEMP/deploy-key"
-          test -s "$RUNNER_TEMP/deploy-hosts"
-      - name: Reject superseded branch commits
-        if: github.event_name == 'push'
-        run: test "$(git ls-remote origin "$GITHUB_REF" | cut -f1)" = "$GITHUB_SHA"
-      - name: Deploy exact image digests, check readiness and rollback on failure
-        env:
-          DEPLOY_KEY_FILE: ${{ runner.temp }}/deploy-key
-          DEPLOY_KNOWN_HOSTS_FILE: ${{ runner.temp }}/deploy-hosts
-          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
-          DEPLOY_ENVIRONMENT: ${{ github.ref == 'refs/heads/dev' && 'dev' || 'prod' }}
-          API_IMAGE: ${{ needs.tests.outputs.api }}
-          BOT_IMAGE: ${{ needs.tests.outputs.bot }}
-          API_IMAGE_BYTES: ${{ needs.tests.outputs.api_bytes }}
-          BOT_IMAGE_BYTES: ${{ needs.tests.outputs.bot_bytes }}
-          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          CATALOG_LAYOUT: ${{ github.event_name == 'workflow_dispatch' && inputs.optimize_catalog && 'street-key-v1' || '' }}
-          LATENCY_SNAPSHOT: ${{ github.event_name == 'workflow_dispatch' && inputs.latency_snapshot && '1' || '' }}
-          LATENCY_FOLLOWUP: ${{ github.event_name == 'workflow_dispatch' && inputs.latency_followup && '1' || '' }}
-        run: python tools/operations/ci_send.py
-      - name: Record release manifest
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: release-${{ github.sha }}
-          path: release.json
-          retention-days: 30
-          if-no-files-found: ignore
-      - name: Remove temporary credentials
-        if: always()
-        run: rm -f "$RUNNER_TEMP/deploy-key" "$RUNNER_TEMP/deploy-hosts"
+    uses: ./.github/workflows/deployment.yml
+    with:
+      environment: dev
+      operation: deploy
+      verified_images: ${{ needs.trusted-runtime.outputs.images }}
+    secrets: inherit

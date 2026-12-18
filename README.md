@@ -65,14 +65,17 @@ erDiagram
 
 ```mermaid
 flowchart LR
-    D[Push dev] --> CI[Тесты и сборка в GitHub Actions]
-    CI --> R[GHCR: проверенные образы]
-    R --> DEV[Автоматический dev]
-    R --> G[Ручной выпуск master с подтверждением]
-    G --> P[Prod: ручное подтверждение выпуска]
+    PR[Pull request] --> Checks[Проверки PR]
+    D[Push dev] --> CI[Проверка точного SHA в Actions]
+    M[Push master] --> CI
+    CI --> R[Проверенные digest в GHCR]
+    R -->|push dev| DEV[Автоматический деплой dev]
+    R -->|CI master| G[Ручной выпуск с master и подтверждение prod]
+    G --> P[Деплой и проверка prod]
+    P --> Release[GitHub Release и обновление документации]
 ```
 
-[CI/CD и откат](docs/src/content/docs/cicd.mdx): сервер запускает готовые образы без сборки; базы и `.env` остаются на сервере.
+Сервер запускает готовые образы по digest. Порядок выпуска, обслуживания и отката описан в [CI/CD и откат](docs/src/content/docs/cicd.mdx).
 
 ```mermaid
 flowchart LR

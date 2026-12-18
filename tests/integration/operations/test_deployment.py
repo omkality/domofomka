@@ -8,13 +8,14 @@ import subprocess
 import tarfile
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
 from ops.deploy import Deployment, main, street_layout_sql, validate_manifest
 from ops.receive_release import unpack, verify_source
 from tests.paths import ROOT
-from tools.operations.ci_image_refs import published_image
+from tools.operations import ci_image_refs
 
 
 @pytest.mark.parametrize("layout", ["services/v2", "v2", "old"])
@@ -450,6 +451,7 @@ def test_legacy_rollback_sender_needs_no_registry_token_or_release_payload(monke
 
 def test_failed_activation_restores_old_images_and_keeps_release_state(tmp_path, monkeypatch):
     deployment, old, new, state = prepare(tmp_path)
+    (old / "release.json").write_text(json.dumps(dict(manifest(), revision="b" * 40)))
     monkeypatch.setattr(deployment, "verify_environment", lambda: None)
     monkeypatch.setattr(deployment, "free_space", lambda *a: None)
     monkeypatch.setattr(deployment, "catalog_change", lambda _: None)
@@ -650,6 +652,7 @@ def test_failed_manual_rollback_restores_current_release(tmp_path, monkeypatch):
 
 def test_catalog_is_restored_before_old_app_when_new_health_fails(tmp_path, monkeypatch):
     deployment, old, new, state = prepare(tmp_path)
+    (old / "release.json").write_text(json.dumps(dict(manifest(), revision="b" * 40)))
     monkeypatch.setattr(deployment, "verify_environment", lambda: None)
     monkeypatch.setattr(deployment, "free_space", lambda *a: None)
     monkeypatch.setattr("ops.deploy.run", lambda *a, **k: SimpleNamespace(stdout="a" * 40 + "\n"))
@@ -694,19 +697,45 @@ def test_bootstrap_cache_cleanup_handles_root_and_ignores_shared_or_foreign_step
 
 
 def test_ci_uses_registry_digest_and_expanded_filesystem_size(monkeypatch):
-    calls = []
-
-    def command(args, **kwargs: object):
-        calls.append(args)
-        return json.dumps({"digest": "sha256:" + "b" * 64}) if "imagetools" in args else "253618865\t/\n"
-
-    monkeypatch.setattr(subprocess, "check_output", command)
     repository = "ghcr.io/omkality/domofomka-api"
-    image, size = published_image(repository, "a" * 40)
-    assert image == repository + "@sha256:" + "b" * 64
-    assert size == 253618865
-    assert calls[0][4] == repository + ":sha-" + "a" * 40
-    assert "--network" in calls[1]
+    digest = "sha256:" + "b" * 64
+    monkeypatch.setattr(
+        subprocess, "run", lambda *a, **k: SimpleNamespace(returncode=0, stdout=json.dumps({"digest": digest}))
+    )
+    commands = []
+
+    def use_image(args, **kwargs: object):
+        commands.append(args)
+        return "253618865\t/\n"
+
+    monkeypatch.setattr(subprocess, "check_output", use_image)
+    assert ci_image_refs.registry_digest(repository + ":sha-" + "a" * 40) == digest
+    image = repository + "@" + digest
+    assert ci_image_refs.expanded_size(image) == 253618865
+    assert image in commands[0]
+    assert "--network" in commands[0]
+
+
+def test_repeated_healthy_deploy_keeps_previous_rollback_target(tmp_path, monkeypatch):
+    deployment, previous_release, new, state = prepare(tmp_path)
+    state["previous"] = str(tmp_path / "previous")
+    deployment.state_path.write_text(json.dumps(state))
+    new_manifest = json.loads((previous_release / "release.json").read_text())
+    (new / "release.json").write_text(json.dumps(new_manifest))
+    monkeypatch.setattr(deployment, "verify_environment", Mock())
+    monkeypatch.setattr(deployment, "free_space", Mock())
+    monkeypatch.setattr(
+        deployment, "inspect", lambda service: {"Config": {"Image": new_manifest["api" if service == "api" else "bot"]}}
+    )
+    check, cleanup, activate = Mock(), Mock(), Mock()
+    monkeypatch.setattr(deployment, "check", check)
+    monkeypatch.setattr(deployment, "cleanup", cleanup)
+    monkeypatch.setattr(deployment, "activate", activate)
+    deployment.deploy(new)
+    check.assert_called_once_with(new)
+    cleanup.assert_called_once()
+    activate.assert_not_called()
+    assert json.loads(deployment.state_path.read_text()) == state
 
 
 @pytest.mark.parametrize("forged", [True, False])

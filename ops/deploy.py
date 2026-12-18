@@ -192,6 +192,14 @@ def validate_manifest(value: dict, target: str) -> dict:
         raise ValueError("Invalid latency follow-up request")
     if value.get("schema_migrations", 0) not in {0, 1}:
         raise ValueError("Unsupported migration protocol")
+    if "version" in value and (
+        not isinstance(value["version"], str) or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", value["version"])
+    ):
+        raise ValueError("Invalid application version")
+    if (value.get("latency_snapshot") or value.get("catalog_layout")) and not any(
+        field in value for name in IMAGES for field in (name, name + "_bytes")
+    ):
+        return value
     for service, pattern in IMAGES.items():
         if not pattern.fullmatch(value.get(service, "")):
             raise ValueError("Immutable image digest required")
@@ -663,6 +671,8 @@ info=json.loads(r.read()); assert info['name']=='domofomka'
         if legacy:
             probe += "assert info['version']=='1.5.6'\n"
         else:
+            if "version" in manifest:
+                probe += f"assert info['version']=={manifest['version']!r}\n"
             probe += """
 from urllib.parse import quote,urlencode
 c.request('GET','/api/v2/codes/msg?'+urlencode({'message':'Королёв, улица Мичурина, дом 1А'}))
@@ -783,6 +793,17 @@ asyncio.run(redis_ready())
             time.sleep(3)
         raise RuntimeError("Release failed readiness check")
 
+    def active_release_ready(self, release: Path, manifest: dict) -> bool:
+        """Проверить, можно ли завершить повторный выпуск без перезапуска."""
+        try:
+            for service, key in (("api", "api"), ("vkbot", "bot")):
+                if self.inspect(service)["Config"]["Image"] != manifest[key]:
+                    return False
+            self.check(release)
+        except subprocess.CalledProcessError:
+            return False
+        return True
+
     def deploy(self, release: Path) -> None:
         """Принять точные digest, проверить данные и переключить приложения с откатом при ошибке."""
         previous = json.loads(self.state_path.read_text())
@@ -792,6 +813,12 @@ asyncio.run(redis_ready())
         self.free_space()
         if manifest.get("catalog_layout"):
             self.maintain_catalog(release, previous)
+            return
+        active = json.loads((Path(previous["current"]) / "release.json").read_text())
+        repeated = all(active.get(key) == manifest[key] for key in ("revision", "api", "bot"))
+        if repeated and self.active_release_ready(release, manifest):
+            self.cleanup()
+            sys.stdout.write(f"Healthy {self.target} release {manifest['revision']} already active\n")
             return
         self.report_container_state("before")
         for service in ("api", "bot"):
@@ -818,6 +845,20 @@ asyncio.run(redis_ready())
             ).stdout.strip()
             if label != manifest["revision"]:
                 raise ValueError("Image revision differs from release commit")
+            if "version" in manifest:
+                version = run(
+                    [
+                        "docker",
+                        "image",
+                        "inspect",
+                        "--format",
+                        '{{index .Config.Labels "org.opencontainers.image.version"}}',
+                        manifest[service],
+                    ],
+                    capture_output=True,
+                ).stdout.strip()
+                if version != manifest["version"]:
+                    raise ValueError("Image version differs from the release manifest")
             self.free_space()
         catalog = self.catalog_change(manifest["api"])
         # Копия до миграций. Автоматический откат меняет образы, а не схему очереди.
@@ -854,15 +895,16 @@ asyncio.run(redis_ready())
             raise
         self.report_container_state("after")
         if str(release) != previous["current"]:
-            write_json(
-                self.state_path,
-                {
-                    "current": str(release),
+            state = (
+                previous
+                if repeated
+                else {
                     "previous": previous["current"],
                     "catalog_transition": catalog,
                     "catalog_direction": "forward",
-                },
+                }
             )
+            write_json(self.state_path, {**state, "current": str(release)})
         (self.root / ".deployed-revision").write_text(manifest["revision"] + "\n")
         journal.unlink()
         self.cleanup()

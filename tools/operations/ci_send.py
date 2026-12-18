@@ -7,6 +7,8 @@ import subprocess
 import tarfile
 from pathlib import Path
 
+from tools.operations.ci_release import REPO_URL, identity, output, validate_receipt
+
 
 def main() -> None:
     """Передать проверенный выпуск по SSH без сохранения токена реестра на диске."""
@@ -37,21 +39,13 @@ def main() -> None:
     if action in {"rollback", "rollback-legacy"}:
         subprocess.run(args, check=True)
         return
-    manifest = {
-        "environment": os.environ["DEPLOY_ENVIRONMENT"],
-        "revision": os.environ["GITHUB_SHA"],
-        "api": os.environ["API_IMAGE"],
-        "bot": os.environ["BOT_IMAGE"],
-        "api_bytes": int(os.environ["API_IMAGE_BYTES"]),
-        "bot_bytes": int(os.environ["BOT_IMAGE_BYTES"]),
-        "schema_migrations": 1,
-    }
-    if os.environ.get("CATALOG_LAYOUT"):
-        manifest["catalog_layout"] = os.environ["CATALOG_LAYOUT"]
-    if os.environ.get("LATENCY_SNAPSHOT") == "1":
-        manifest["latency_snapshot"] = True
-    if os.environ.get("LATENCY_FOLLOWUP") == "1":
-        manifest["latency_followup"] = True
+    revision, version = identity()
+    manifest = json.loads(os.environ["DEPLOY_MANIFEST"])
+    if manifest["revision"] != revision or manifest["environment"] != os.environ["DEPLOY_ENVIRONMENT"]:
+        raise ValueError("Deployment manifest differs from the selected commit or environment")
+    operation = manifest.get("catalog_layout") or manifest.get("latency_snapshot")
+    if not operation:
+        validate_receipt({**manifest, "schema": 1}, revision, version)
     buffer = io.BytesIO()
     with tarfile.open(fileobj=buffer, mode="w") as archive:
         for name in ("compose.deploy.yml", "ops/deploy.py"):
@@ -63,6 +57,9 @@ def main() -> None:
     Path("release.json").write_text(json.dumps(manifest, indent=2) + "\n")
     header = json.dumps({"actor": os.environ["GITHUB_ACTOR"], "token": os.environ["GHCR_TOKEN"]}).encode() + b"\n"
     subprocess.run(args, input=header + buffer.getvalue(), check=True)
+    if not operation:
+        output("url", f"{REPO_URL}/commit/{revision}")
+        output("deployed", json.dumps(manifest, separators=(",", ":")))
 
 
 if __name__ == "__main__":
