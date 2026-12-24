@@ -8,7 +8,7 @@ from time import monotonic
 from src.infrastructure.telemetry import span
 
 NEGATIVE_CACHE_LIMIT = 4096
-REFRESH_INTERVAL_SECONDS = 20
+REFRESH_INTERVAL_SECONDS = 10
 
 
 @dataclass(slots=True)
@@ -20,25 +20,31 @@ class NegativeMembership:
 
 
 class MembershipCache:
-    """Хранить только недавние отказы VK для одного сообщества."""
+    """Хранить недавние отказы VK и ограничивать нажатия кнопки в одном сообществе."""
 
     def __init__(self, negative_ttl: float) -> None:
         """Ограничить время подавления повторных проверок подписки."""
         self.negative_ttl = negative_ttl
         self.negative: OrderedDict[int, NegativeMembership] = OrderedDict()
-        self.refresh_until: OrderedDict[int, float] = OrderedDict()
+        self.refreshes: OrderedDict[int, tuple[float, int | None]] = OrderedDict()
 
-    async def check(self, peer: int, fetch: Callable[[], Awaitable[bool]], *, refresh: bool = False) -> bool | None:
-        """Вернуть свежий ответ VK или None, если повторный отказ уже известен."""
+    async def check(
+        self, peer: int, fetch: Callable[[], Awaitable[bool]], *, refresh: bool = False, inbox_id: int | None = None
+    ) -> bool | None:
+        """Вернуть ответ VK или None при повторном нажатии либо действующем кеше отказов."""
         now = monotonic()
         if refresh:
-            if self.refresh_until.get(peer, 0) > now:
-                with span("vk.membership_refresh_limited"):
-                    return None
-            self.refresh_until[peer] = now + REFRESH_INTERVAL_SECONDS
-            self.refresh_until.move_to_end(peer)
-            if len(self.refresh_until) > NEGATIVE_CACHE_LIMIT:
-                self.refresh_until.popitem(last=False)
+            until, previous_id = self.refreshes.get(peer, (0, None))
+            if now < until:
+                # Повтор того же задания после сбоя должен завершить первую проверку.
+                if inbox_id is None or inbox_id != previous_id:
+                    with span("vk.membership_refresh_limited"):
+                        return None
+            else:
+                self.refreshes[peer] = now + REFRESH_INTERVAL_SECONDS, inbox_id
+                self.refreshes.move_to_end(peer)
+                if len(self.refreshes) > NEGATIVE_CACHE_LIMIT:
+                    self.refreshes.popitem(last=False)
         cached = self.negative.get(peer)
         if not refresh and cached and cached.repeated and cached.until > now:
             with span("vk.membership_negative_cache"):

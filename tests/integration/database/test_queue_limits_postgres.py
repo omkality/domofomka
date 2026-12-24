@@ -115,6 +115,37 @@ async def test_pending_duplicates_keep_only_latest_occurrence_and_do_not_use_all
 
 
 @pytest.mark.asyncio
+async def test_double_subscription_click_in_one_batch_keeps_the_first_click(store):
+    from src.vkbot.keyboard import SUBSCRIPTION_CHECK_TEXT
+
+    queue = await limited(store)
+    await queue.ingest([request(queue, n, text=SUBSCRIPTION_CHECK_TEXT) for n in (1, 2)])
+    first = await queue.claim("bot_inbox")
+    assert first["payload"]["message"]["id"] == 1
+    await queue.plan(first, [])
+    assert await queue.claim("bot_inbox") is None
+
+
+@pytest.mark.asyncio
+async def test_new_subscription_click_can_be_checked_while_first_reply_waits(store):
+    from src.vkbot.keyboard import SUBSCRIPTION_CHECK_TEXT
+
+    queue = await limited(store)
+    await queue.ingest([request(queue, 1, text=SUBSCRIPTION_CHECK_TEXT)])
+    first = await queue.claim("bot_inbox")
+    await queue.plan(first, [{"method": "send", "params": {"message": "Ответ", "reply_to": 1}}])
+    await queue.ingest([request(queue, 11, text=SUBSCRIPTION_CHECK_TEXT)])
+    second = await queue.claim("bot_inbox")
+    assert second is not None
+    await queue.plan(second, [{"method": "send", "params": {"message": "Новый ответ", "reply_to": 11}}])
+    reply = await queue.claim("bot_outbox")
+    assert reply is not None
+    assert reply["inbox_id"] == first["id"]
+    await queue.finish(reply)
+    assert (await queue.claim("bot_outbox"))["inbox_id"] == second["id"]
+
+
+@pytest.mark.asyncio
 async def test_history_after_half_day_offline_is_bounded_and_longpoll_replay_is_deduplicated(store):
     from src.vkbot.recovery import Reconciler
 
