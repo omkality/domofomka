@@ -130,7 +130,7 @@ UNION ALL SELECT 'subscription_prompts_suppressed', count(*) FROM activity
     WHERE decision = 'subscription_required' AND hint_suppressed = 'true'
 UNION ALL SELECT 'jobs_delayed_by_sustained_rate', count(*) FROM activity WHERE sustained_delayed = 'true'
 UNION ALL SELECT 'jobs_skipped_by_subscription_guard', count(*) FROM activity
-    WHERE decision = 'subscription_recently_rejected';
+    WHERE decision IN ('subscription_recently_rejected', 'subscription_refresh_limited');
 
 \echo Recent recorded VK attempts
 WITH recent AS MATERIALIZED (

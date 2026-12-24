@@ -566,7 +566,6 @@ async def test_automatic_subscription_prompt_has_its_own_repeat_interval(store):
 
     limited = QueueStore(store.dsn, store.group_id, hint_interval_seconds=15)
     automatic = {"method": "send", "params": {"message": "Подпишитесь"}, "hint": "subscription_prompt"}
-    explicit = {**automatic, "hint": True}
 
     with patch("src.vkbot.queue.time.time", return_value=100) as clock:
         await limited.ingest([record(limited)])
@@ -578,14 +577,60 @@ async def test_automatic_subscription_prompt_has_its_own_repeat_interval(store):
         await limited.plan(await limited.claim("bot_inbox"), [automatic])
         assert await limited.claim("bot_outbox") is None
 
+        clock.return_value = 160
         await limited.ingest([record(limited, cmid=3)])
-        await limited.plan(await limited.claim("bot_inbox"), [explicit])
-        await limited.finish(await limited.claim("bot_outbox"))
-
-        clock.return_value = 180
-        await limited.ingest([record(limited, cmid=4)])
         await limited.plan(await limited.claim("bot_inbox"), [automatic])
         assert await limited.claim("bot_outbox") is not None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("member", [False, True])
+async def test_subscription_checks_after_invitation_use_only_the_button_interval(store, monkeypatch, member):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, Mock
+
+    from src.vkbot.keyboard import SUBSCRIPTION_CHECK_TEXT
+    from src.vkbot.membership import MembershipCache
+    from src.vkbot.processor import Processor, RateGate
+
+    clock = Mock(return_value=100)
+    monkeypatch.setattr("src.vkbot.membership.monotonic", clock)
+    monkeypatch.setattr("src.vkbot.queue.time.time", clock)
+    queue = QueueStore(store.dsn, store.group_id, hint_interval_seconds=15, max_pending_messages_per_peer=3)
+    settings = SimpleNamespace(vk_group_token="test-token", vk_group_id=str(store.group_id))
+    processor = Processor(settings, queue, RateGate(0), MembershipCache(negative_ttl=20))
+    check = AsyncMock(side_effect=[False, member, member, not member])
+    monkeypatch.setattr(processor, "_fetch_membership", check)
+
+    async def process(cmid, text=SUBSCRIPTION_CHECK_TEXT):
+        item = record(queue, cmid=cmid)
+        item["payload"]["message"]["text"] = text
+        await queue.ingest([item])
+        await processor.plan(await queue.claim("bot_inbox"))
+        reply = await queue.claim("bot_outbox")
+        if reply:
+            assert reply["params"]["reply_to"] == cmid
+            await queue.finish(reply)
+            return reply["params"]["message"]
+        return None
+
+    try:
+        assert "подпишитесь" in await process(1, "Тестовая 1")
+        clock.return_value = 104
+        first = await process(2)
+        assert first
+        clock.return_value = 113
+        assert await process(3) is None
+        assert check.await_count == 2
+        clock.return_value = 114
+        assert await process(4) == first
+        clock.return_value = 130
+        changed = await process(5)
+        assert changed
+        assert changed != first
+        assert check.await_count == 4
+    finally:
+        await processor.close()
 
 
 @pytest.mark.asyncio

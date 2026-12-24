@@ -2,12 +2,13 @@ import json
 import time
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import ANY, AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 import pytest_asyncio
 from requests.exceptions import ReadTimeout
 
+from src.vkbot.membership import MembershipCache
 from src.vkbot.processor import LookupUnavailable, Processor, RateGate, RateSession, code_answer
 from src.vkbot.queue import QueueStore, event_record
 from src.vkbot.recovery import Reconciler
@@ -686,18 +687,46 @@ async def test_subscription_invitation_is_a_hint_and_membership_is_checked_again
 
 
 @pytest.mark.asyncio
-async def test_explicit_subscription_check_does_not_send_an_address_lookup(processor):
-    processor.membership = MagicMock(check=AsyncMock(return_value=True))
+@pytest.mark.parametrize("member", [False, True])
+async def test_explicit_subscription_check_replies_independently_of_hints(processor, member):
+    processor.membership = MembershipCache(negative_ttl=20)
+    processor.vk.groups.isMember.return_value = int(member)
     processor.lookup = AsyncMock()
     job = {
+        "id": 1,
         "kind": "message_new",
         "peer_id": 100,
         "payload": {"message": {"id": 42, "text": "Проверить подписку"}},
     }
     await processor.plan(job)
-    processor.membership.check.assert_awaited_once_with(100, ANY, refresh=True)
+    processor.vk.groups.isMember.assert_called_once()
     processor.lookup.assert_not_called()
-    assert "Подписка подтверждена" in processor.store.plan.call_args.args[1][0]["params"]["message"]
+    (reply,) = processor.store.plan.call_args.args[1]
+    assert not reply.get("hint")
+    assert reply["params"]["reply_to"] == 42
+    if member:
+        assert "Подписка подтверждена" in reply["params"]["message"]
+    else:
+        assert "10 секунд" in reply["params"]["message"]
+        assert "Проверить подписку" in reply["params"]["keyboard"]
+
+
+@pytest.mark.asyncio
+async def test_subscription_check_retry_after_timeout_is_not_a_second_click(processor):
+    processor.membership = MembershipCache(negative_ttl=20)
+    processor.vk.groups.isMember.side_effect = [ReadTimeout(), 1]
+    job = {
+        "id": 1,
+        "kind": "message_new",
+        "peer_id": 100,
+        "payload": {"message": {"id": 42, "text": "Проверить подписку"}},
+    }
+    with pytest.raises(ReadTimeout):
+        await processor.plan(dict(job, attempts=1))
+    processor.store.plan.assert_not_called()
+    await processor.plan(dict(job, attempts=2))
+    (reply,) = processor.store.plan.call_args.args[1]
+    assert "Подписка подтверждена" in reply["params"]["message"]
 
 
 @pytest.mark.asyncio

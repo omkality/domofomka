@@ -17,7 +17,7 @@ from src.vkbot.keyboard import (
     get_subscription_keyboard,
     serialize_inline_keyboard,
 )
-from src.vkbot.membership import MembershipCache
+from src.vkbot.membership import REFRESH_INTERVAL_SECONDS, MembershipCache
 from src.vkbot.presentation import (
     ADDRESS_PAGE_SIZE,
     address_choices,
@@ -124,10 +124,12 @@ class Processor:
         else:
             raise ValueError("Unsupported inbox event")
 
-    async def _is_member(self, peer: int, *, refresh: bool = False) -> bool | None:
+    async def _is_member(self, peer: int, *, refresh: bool = False, inbox_id: int | None = None) -> bool | None:
         """Проверить подписку или учесть недавний повторный отказ VK."""
         if self.membership is not None:
-            return await self.membership.check(peer, lambda: self._fetch_membership(peer), refresh=refresh)
+            return await self.membership.check(
+                peer, lambda: self._fetch_membership(peer), refresh=refresh, inbox_id=inbox_id
+            )
         return await self._fetch_membership(peer)
 
     async def _fetch_membership(self, peer: int) -> bool:
@@ -152,9 +154,9 @@ class Processor:
         text = (message.get("text") or "").strip().casefold()
         start = text == "начать"
         refresh = text == SUBSCRIPTION_CHECK_TEXT.casefold()
-        member = False if start else await self._is_member(peer, refresh=refresh)
+        member = False if start else await self._is_member(peer, refresh=refresh, inbox_id=job.get("id"))
         if member is None:
-            note(decision="subscription_recently_rejected")
+            note(decision="subscription_refresh_limited" if refresh else "subscription_recently_rejected")
             await self.store.plan(job, [])
             return
         if start:
@@ -169,6 +171,19 @@ class Processor:
                     ),
                 }
             )
+        elif refresh:
+            if member:
+                note(decision="subscription_confirmed")
+                answer = "Подписка подтверждена. Пришлите адрес."
+                keyboard = get_location_keyboard()
+            else:
+                note(decision="subscription_required")
+                answer = (
+                    "VK пока не подтверждает подписку. Проверьте, что вы вступили в группу, "
+                    f"и повторите проверку через {REFRESH_INTERVAL_SECONDS} секунд."
+                )
+                keyboard = get_subscription_keyboard()
+            effects.append({"method": "send", "params": dict(base, message=answer, keyboard=keyboard)})
         elif not member:
             note(decision="subscription_required")
             effects.append(
@@ -177,17 +192,7 @@ class Processor:
                     "params": dict(
                         base, message="Пожалуйста, подпишитесь на группу", keyboard=get_subscription_keyboard()
                     ),
-                    "hint": True if refresh else "subscription_prompt",
-                }
-            )
-        elif refresh:
-            effects.append(
-                {
-                    "method": "send",
-                    "params": dict(
-                        base, message="Подписка подтверждена. Пришлите адрес.", keyboard=get_location_keyboard()
-                    ),
-                    "hint": True,
+                    "hint": "subscription_prompt",
                 }
             )
         else:
