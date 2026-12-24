@@ -20,6 +20,7 @@ from src.infrastructure.database.schema import require_schema_async
 from src.infrastructure.network import network_settings
 from src.infrastructure.telemetry import active, measured
 from src.vkbot.identity import message_event_keys
+from src.vkbot.keyboard import SUBSCRIPTION_CHECK_TEXT
 from src.vkbot.reply_poll import POLL_CODE_LOOKUP, POLL_MIN_SEARCHES, ReplyPoll
 
 SUBSCRIPTION_PROMPT_INTERVAL_SECONDS = 60
@@ -184,6 +185,8 @@ class QueueStore:
               SELECT
                 i.id,
                 i.occurred_at,
+                i.attempts,
+                CASE WHEN lower(btrim(i.payload #>> '{message,text}')) = %s THEN i.id END AS check_id,
                 coalesce(
                   (i.payload #>> '{message,conversation_message_id}')::bigint,
                   (i.payload #>> '{message,id}')::bigint,
@@ -243,8 +246,10 @@ class QueueStore:
               SELECT
                 *,
                 row_number() OVER (
-                  PARTITION BY signature
+                  -- An admitted check keeps its reply or retry. New clicks still pass the time gate.
+                  PARTITION BY signature, CASE WHEN attempts > 0 THEN check_id END
                   ORDER BY
+                    check_id,
                     occurred_at DESC,
                     message_order DESC,
                     id DESC
@@ -299,7 +304,15 @@ class QueueStore:
               i.id = o.id
             RETURNING i.id
             """,
-                (self.group_id, peer, self.group_id, peer, self.max_pending_messages_per_peer, time.time()),
+                (
+                    self.group_id,
+                    peer,
+                    self.group_id,
+                    peer,
+                    SUBSCRIPTION_CHECK_TEXT.casefold(),
+                    self.max_pending_messages_per_peer,
+                    time.time(),
+                ),
             )
         ).fetchall()
         ids = {r["id"] for r in rows}

@@ -18,6 +18,8 @@ async def test_negative_cache_starts_on_repeat_and_allows_one_explicit_refresh(m
     assert vk.await_count == 2
     assert await membership.check(11, vk, refresh=True) is False
     assert await membership.check(11, vk, refresh=True) is None
+    clock.return_value = 110
+    assert await membership.check(11, vk) is None
     assert vk.await_count == 3
     clock.return_value = 120
     assert await membership.check(11, vk) is True
@@ -55,8 +57,10 @@ async def test_explicit_checks_are_independently_limited_even_for_members(monkey
     assert await membership.check(11, vk, refresh=True) is None
     assert await membership.check(22, vk, refresh=True) is True
     assert await membership.check(11, vk) is True
+    clock.return_value = 109.99
+    assert await membership.check(11, vk, refresh=True) is None
     assert vk.await_count == 3
-    clock.return_value = 120
+    clock.return_value = 110
     assert await membership.check(11, vk, refresh=True) is True
     assert vk.await_count == 4
 
