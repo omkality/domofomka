@@ -153,6 +153,11 @@ views {
               domofomka.bot.transport -> vk 'Использует прямой маршрут'
             }
           }
+          opt 'Ошибка VK 5 допускает повтор и осталась HTTP-попытка' {
+            domofomka.bot.transport -> domofomka.bot.transport 'Через секунду повторяет запрос по тому же маршруту с учётом RateGate' {
+              notes 'Сохраняет random_id отправки и параметры редактирования. Повторный отказ авторизации включает общую паузу очереди.'
+            }
+          }
           alt {
             when 'VK подтвердил действие' {
               domofomka.bot.sender -> domofomka.postgres.queue.outbox 'Сохраняет результат, контекст и done'
@@ -166,7 +171,9 @@ views {
               domofomka.bot.sender -> domofomka.postgres.queue.outbox 'Оставляет failed для оператора; автоматического повтора нет'
             }
           }
-          domofomka.bot.sender -> domofomka.postgres.queue.diagnostics 'Сохраняет этапы и сетевые маршруты в пределах бюджета'
+          domofomka.bot.sender -> domofomka.postgres.queue.diagnostics 'Сохраняет этапы и сетевые маршруты в пределах бюджета' {
+            notes 'При отказе VK сохраняются код, доступный подкод и очищенное пояснение. В журнале процесса действуют отдельные лимиты на примеры и повторы.'
+          }
         }
       }
     }

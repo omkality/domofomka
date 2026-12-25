@@ -22,6 +22,7 @@ from src.vkbot.processor import Processor
 from src.vkbot.queue import QueueStore, event_record, retry_delay, safe_error
 from src.vkbot.recovery import Reconciler
 from src.vkbot.reply_poll import ReplyPoll
+from src.vkbot.vk_errors import rejections
 
 logger = logging.getLogger(__name__)
 INGEST_BATCH_SIZE = 50
@@ -118,6 +119,7 @@ class Runtime:
 
         while True:
             try:
+                rejections.flush_due()
                 result = await compact(
                     self.store,
                     self.settings.queue_retention_days * 86400,

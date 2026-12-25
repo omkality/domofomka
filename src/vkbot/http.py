@@ -15,7 +15,8 @@ from vk_api.exceptions import ApiError
 
 from src.infrastructure.network import network_settings
 from src.infrastructure.proxy import proxy_health
-from src.infrastructure.telemetry import active, measured, span
+from src.infrastructure.telemetry import measured, span
+from src.vkbot.vk_errors import record_error
 
 VK_RATE_LIMIT_CODES = frozenset({6, 9, 29})
 
@@ -85,7 +86,8 @@ class TimeoutSession(Session):
             "messages.edit",
         }
         data = kwargs.get("data")
-        deduplicated_send = api_method == "messages.send" and isinstance(data, dict) and bool(data.get("random_id"))
+        random_id = data.get("random_id") if isinstance(data, dict) else None
+        deduplicated_send = api_method == "messages.send" and type(random_id) is int and random_id != 0
         retryable = endpoint.hostname == "api.vk.com" and (api_method in safe_methods or deduplicated_send)
         # Unknown mutating methods are never automatically replayed.
         safe_replay = retryable or method.upper() in {"GET", "HEAD"}
@@ -94,10 +96,22 @@ class TimeoutSession(Session):
             if retryable
             else (network_settings.vk_fallback_attempts if managed_proxy and safe_replay else 1)
         )
+        # History reads can repeat on an explicit VK refusal without extending their timeout budget.
+        auth_retryable = (
+            endpoint.hostname == "api.vk.com"
+            and endpoint.scheme == "https"
+            and method.upper() == "POST"
+            and (retryable or api_method in {"messages.getHistory", "messages.getConversations"})
+            and isinstance(data, dict)
+            and bool(data.get("access_token"))
+        )
+        auth_route: tuple[bool, str] | None = None
         proxy_failed = False
-        for attempt in range(attempts):
+        for attempt in range(max(attempts, 2 if auth_retryable else 1)):
             routed = dict(kwargs)
-            use_proxy, reason = proxy_health.decision("vk", managed_proxy) if managed_proxy else (False, "not_managed")
+            use_proxy, reason = auth_route or (
+                proxy_health.decision("vk", managed_proxy) if managed_proxy else (False, "not_managed")
+            )
             if proxy_failed and not use_proxy:
                 reason = "proxy_connect_failed"
             if managed_proxy:
@@ -106,29 +120,38 @@ class TimeoutSession(Session):
                     "http": managed_proxy if use_proxy else "",
                     "https": managed_proxy if use_proxy else "",
                 }
+            route = "ru_proxy" if use_proxy else ("external" if "proxies" in kwargs else "direct")
             try:
                 with span(
                     "network.vk",
                     kind="network",
                     target="vk",
                     operation="longpoll" if self.longpoll else api_method,
-                    route="ru_proxy" if use_proxy else ("external" if "proxies" in kwargs else "direct"),
+                    route=route,
                     route_reason=reason,
                     attempt=attempt + 1,
                     timeout_seconds=kwargs["timeout"],
                 ) as detail:
+                    if auth_route is not None:
+                        detail["vk_auth_retry"] = True
                     response = super().request(method, url, **routed)
                     detail["http_status"] = response.status_code
-                    if active() and endpoint.hostname == "api.vk.com":
-                        try:
-                            error = response.json().get("error", {})
-                            if error.get("error_code") is not None:
-                                detail["provider_error_code"] = str(error["error_code"])
-                        except (ValueError, AttributeError, TypeError):
-                            pass
+                    retry = endpoint.hostname == "api.vk.com" and record_error(
+                        response,
+                        detail,
+                        api_method,
+                        route,
+                        allow_auth_retry=(
+                            auth_retryable and auth_route is None and attempt + 1 < network_settings.vk_retry_attempts
+                        ),
+                    )
                 if use_proxy:
                     proxy_health.succeeded("vk", managed_proxy)
-                return response
+                if not retry:
+                    return response
+                auth_route = (use_proxy, reason)
+                with span("network.retry_wait", target="vk", reason="vk_auth"):
+                    time.sleep(network_settings.vk_retry_delay_seconds)
             except (ConnectionError, Timeout) as exc:
                 # Only a failed proxy connection changes routing. A response
                 # timeout may follow a successful mutation; keep existing safe retries.
@@ -137,7 +160,7 @@ class TimeoutSession(Session):
                     proxy_health.failed("vk", managed_proxy)
                 elif use_proxy:
                     proxy_health.succeeded("vk", managed_proxy)
-                if attempt == attempts - 1:
+                if auth_route is not None or attempt + 1 >= attempts:
                     raise
                 with span("network.retry_wait", target="vk"):
                     time.sleep((attempt + 1) * network_settings.vk_retry_delay_seconds)

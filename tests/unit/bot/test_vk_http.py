@@ -1,14 +1,142 @@
+import json
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 from requests import Response, Session
 from requests.exceptions import ReadTimeout
 from vk_api.exceptions import ApiError
 
+from src.infrastructure.network import network_settings
+from src.infrastructure.telemetry import Capture
 from src.vkbot.http import RateGate, RateSession, TimeoutSession, VkApi, call_vk
+
+
+def vk_response(error_code=None, message="User authorization failed"):
+    response = Response()
+    response.status_code = 200
+    result = {"response": 47} if error_code is None else {"error": {"error_code": error_code, "error_msg": message}}
+    response._content = json.dumps(result).encode()
+    return response
+
+
+def test_transient_auth_failure_reuses_same_send_and_route_without_exposing_credentials(caplog):
+    gate = Mock()
+    with (
+        RateSession(gate) as session,
+        Capture() as capture,
+        patch.object(
+            Session, "send", side_effect=[vk_response(5, "User authorization failed: SECRET"), vk_response()]
+        ) as send,
+        patch("src.vkbot.http.proxy_health.decision", side_effect=[(True, "preferred")]) as decision,
+        patch("src.vkbot.http.time.sleep") as sleep,
+    ):
+        session.vk_proxy_url = "http://user:SECRET@proxy.invalid"
+        vk = VkApi(token="SECRET", session=session)
+        assert vk.method("messages.send", {"peer_id": 1, "random_id": 23, "message": "PRIVATE"}) == 47
+    decision.assert_called_once()
+    first, second = send.call_args_list
+    assert first.kwargs["proxies"] == second.kwargs["proxies"]
+    assert first.args[0].body == second.args[0].body
+    assert gate.wait.call_count == 2
+    sleep.assert_called_once_with(network_settings.vk_retry_delay_seconds)
+    attempts = [s for s in capture.rows if s["stage"] == "network.vk"]
+    assert [s["status"] for s in attempts] == ["error", "success"]
+    assert attempts[0]["attributes"]["provider_error_code"] == "5"
+    assert attempts[0]["attributes"]["vk_auth_reason"] == "unspecified"
+    assert attempts[1]["attributes"]["vk_auth_retry"] is True
+    assert all(value not in json.dumps(capture.packet()) + caplog.text for value in ("SECRET", "PRIVATE"))
+
+
+@pytest.mark.parametrize(
+    "method",
+    [
+        "groups.isMember",
+        "groups.getLongPollServer",
+        "messages.edit",
+        "messages.getById",
+        "messages.getByConversationMessageId",
+        "messages.getHistory",
+        "messages.getConversations",
+    ],
+)
+def test_repeated_auth_refusal_reaches_sdk_after_one_retry_without_telemetry(method):
+    with (
+        RateSession(RateGate(0)) as session,
+        patch.object(Session, "send", return_value=vk_response(5)) as send,
+        patch("src.vkbot.http.time.sleep"),
+    ):
+        with pytest.raises(ApiError) as error:
+            VkApi(token="synthetic", session=session).method(method)
+        assert error.value.code == 5
+        assert send.call_count == 2
+
+
+@pytest.mark.parametrize(
+    ("method", "params", "code", "reason"),
+    [
+        ("messages.send", {"random_id": 0}, 5, "User authorization failed"),
+        ("messages.send", {}, 5, "User authorization failed"),
+        ("messages.sendMessageEventAnswer", {}, 5, "User authorization failed"),
+        ("unknown.write", {}, 5, "User authorization failed"),
+        ("groups.isMember", {}, 5, "User authorization failed: access_token has expired."),
+        ("groups.isMember", {}, 5, "User authorization failed: token revoked"),
+        ("groups.isMember", {}, 5, "User authorization failed: token from another IP address"),
+        ("groups.isMember", {}, 27, "Group authorization failed"),
+        ("groups.isMember", {}, 9, "Flood control"),
+        ("groups.isMember", {}, 29, "Rate limit reached"),
+    ],
+)
+def test_auth_retry_excludes_unsafe_calls_terminal_rejections_and_limits(method, params, code, reason):
+    with (
+        RateSession(RateGate(0)) as session,
+        patch.object(Session, "send", return_value=vk_response(code, reason)) as send,
+        patch("src.vkbot.http.time.sleep") as sleep,
+    ):
+        with pytest.raises(ApiError) as error:
+            VkApi(token="synthetic", session=session).method(method, params)
+        assert error.value.code == code
+        send.assert_called_once()
+        sleep.assert_not_called()
+
+
+@pytest.mark.parametrize("budget", [1, 2])
+def test_auth_retry_respects_remaining_http_budget(monkeypatch, budget):
+    monkeypatch.setattr(network_settings, "vk_retry_attempts", budget)
+    responses = [ReadTimeout()] * (budget - 1) + [vk_response(5)]
+    with (
+        RateSession(RateGate(0)) as session,
+        patch.object(Session, "send", side_effect=responses) as send,
+        patch("src.vkbot.http.time.sleep"),
+    ):
+        with pytest.raises(ApiError) as error:
+            VkApi(token="synthetic", session=session).method("groups.isMember")
+        assert error.value.code == 5
+        assert send.call_count == budget
+
+
+def test_auth_retry_preserves_following_rate_limit_and_stops():
+    with (
+        RateSession(RateGate(0)) as session,
+        patch.object(Session, "send", side_effect=[vk_response(5, "invalid access_token"), vk_response(6)]) as send,
+        patch("src.vkbot.http.time.sleep"),
+    ):
+        with pytest.raises(ApiError) as error:
+            VkApi(token="synthetic", session=session).method("groups.isMember")
+        assert error.value.code == 6
+        assert send.call_count == 2
+
+
+def test_history_read_timeout_keeps_single_attempt():
+    with (
+        RateSession(RateGate(0)) as session,
+        patch.object(Session, "send", side_effect=ReadTimeout()) as send,
+        pytest.raises(ReadTimeout),
+    ):
+        VkApi(token="synthetic", session=session).method("messages.getHistory")
+    send.assert_called_once()
 
 
 @pytest.mark.asyncio
