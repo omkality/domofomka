@@ -1,6 +1,7 @@
 """Атомарность, ограничение соединений и отмена нативной async-очереди."""
 
 import asyncio
+import json
 import threading
 import time
 from types import SimpleNamespace
@@ -81,26 +82,37 @@ async def test_vk_pause_cannot_be_shortened_by_a_concurrent_response(store):
 
 
 @pytest.mark.asyncio
-async def test_vk_error_six_releases_worker_and_defers_persisted_send(store, monkeypatch):
+@pytest.mark.parametrize(("code", "recovers"), [(6, False), (5, False), (5, True)])
+async def test_vk_worker_retries_transient_auth_and_defers_persistent_errors(store, monkeypatch, code, recovers):
+    monkeypatch.setattr(network_settings, "vk_retry_delay_seconds", 0.01)
     await store.ingest([incoming(store)])
     await store.plan(await store.claim("bot_inbox"), [{"method": "send", "params": {"peer_id": 10}}])
     sent = []
-    deferred = asyncio.Event()
+    processed = asyncio.Event()
     fail = store.fail
+    finish = store.finish
 
     def send(_session, request, **_options: object):
         sent.append(parse_qs(request.body)["random_id"][0])
         response = Response()
         response.status_code = 200
-        response._content = b'{"error":{"error_code":6,"error_msg":"Too many requests"}}'
+        if recovers and len(sent) == 2:
+            response._content = b'{"response":47}'
+        else:
+            response._content = json.dumps({"error": {"error_code": code, "error_msg": "Test error"}}).encode()
         return response
 
     async def save_failure(table, job, error, delay, permanent):
         await fail(table, job, error, delay, permanent)
-        deferred.set()
+        processed.set()
+
+    async def save_success(*args: object, **kwargs: object):
+        await finish(*args, **kwargs)
+        processed.set()
 
     monkeypatch.setattr(Session, "send", send)
     monkeypatch.setattr(store, "fail", save_failure)
+    monkeypatch.setattr(store, "finish", save_success)
     runtime = object.__new__(Runtime)
     runtime.store = store
     runtime.gate = RateGate(0)
@@ -116,8 +128,12 @@ async def test_vk_error_six_releases_worker_and_defers_persisted_send(store, mon
     )
     task = asyncio.create_task(runtime._worker("bot_outbox", 0))
     try:
-        await asyncio.wait_for(deferred.wait(), timeout=5)
-        assert await store.get_state("vk_paused_until") > time.time()
+        await asyncio.wait_for(processed.wait(), timeout=5)
+        pause = await store.get_state("vk_paused_until", 0)
+        if recovers:
+            assert pause == 0
+        else:
+            assert pause > time.time()
         assert await store.claim("bot_outbox") is None
         async with store.connect() as db:
             job = await (
@@ -125,11 +141,11 @@ async def test_vk_error_six_releases_worker_and_defers_persisted_send(store, mon
                     "SELECT id, status, attempts, owner, result FROM bot_outbox WHERE group_id=%s", (store.group_id,)
                 )
             ).fetchone()
-        assert sent == [str(job["id"])]
-        assert job["status"] == "pending"
+        assert sent == [str(job["id"])] * (2 if code == 5 else 1)
+        assert job["status"] == ("done" if recovers else "pending")
         assert job["attempts"] == 1
         assert job["owner"] is None
-        assert job["result"] is None
+        assert job["result"] == (47 if recovers else None)
     finally:
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
