@@ -35,7 +35,7 @@ model {
       planner = component 'Планирование ответа' { description 'processor.py и membership.py проверяют подписку. Для обычных запросов действует кеш повторных отказов, для кнопки — пауза 10 секунд. После допуска планировщик запрашивает адрес у HTTP API.' }
       presentation = component 'Текст и клавиатуры' { description 'presentation.py и keyboard.py: чистые функции; лимит кнопок, отмена, возврат к адресам.' }
       sender = component 'Доставка' { description 'Асинхронный processor.py deliver: постоянный random_id для send; повтор того же edit; async-транзакция завершения после подтверждения. Лимит соединений QueueStore задаёт QUEUE_DB_MAX_CONCURRENT.' }
-      transport = component 'Транспорт VK' { description 'http.py использует vk-api и requests в потоках с общим RateGate. При коде 5 разрешён один короткий повтор безопасного запроса по тому же маршруту. Код 6 сразу получает планировщик. Отмена worker ждёт завершения начатого запроса SDK.' }
+      transport = component 'Транспорт VK' { description 'http.py использует vk-api и requests в потоках с общим RateGate. При коде 5 разрешён один короткий повтор безопасного запроса по тому же маршруту. Код 6 сразу получает планировщик. vk_errors.py очищает описания отказов и ограничивает число примеров в журнале. Отмена worker ждёт завершения начатого запроса SDK.' }
       policy = component 'Лимиты пользователя' { description 'queue.py: короткий и длинный бюджеты по peer_id, объединение лишних запросов и пауза между повторными приглашениями подписаться.' }
     }
     api = container 'HTTP-сервис кодов' {

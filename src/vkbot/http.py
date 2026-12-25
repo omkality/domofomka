@@ -1,7 +1,6 @@
 """Ограниченные HTTP-попытки VK, общий RateGate и выбор сетевого маршрута."""
 
 import asyncio
-import logging
 import os
 import threading
 import time
@@ -16,49 +15,10 @@ from vk_api.exceptions import ApiError
 
 from src.infrastructure.network import network_settings
 from src.infrastructure.proxy import proxy_health
-from src.infrastructure.telemetry import active, measured, span
+from src.infrastructure.telemetry import measured, span
+from src.vkbot.vk_errors import record_error
 
 VK_RATE_LIMIT_CODES = frozenset({6, 9, 29})
-logger = logging.getLogger(__name__)
-
-
-def _auth_reason(message: str) -> str:
-    """Вернуть только безопасную категорию ошибки без текста ответа VK."""
-    message = message.lower()
-    for marker, category in (
-        ("expired", "expired"),
-        ("revoked", "revoked"),
-        ("blocked", "blocked"),
-        ("banned", "blocked"),
-        ("ip address", "ip_restricted"),
-        ("another ip", "ip_restricted"),
-        ("different ip", "ip_restricted"),
-        ("invalid access_token", "invalid_token"),
-        ("access_token is invalid", "invalid_token"),
-    ):
-        if marker in message:
-            return category
-    return "unspecified"
-
-
-def _record_vk_error(response: Response, detail: dict) -> str | None:
-    """Отметить отказ API внутри HTTP-ответа и выделить ошибку авторизации."""
-    try:
-        body = response.json()
-    except ValueError:
-        return None
-    error = body.get("error") if isinstance(body, dict) else None
-    if not isinstance(error, dict) or error.get("error_code") is None:
-        return None
-    code = str(error["error_code"])
-    if not code.isdecimal():
-        return None
-    detail["provider_error_code"] = code
-    if code != "5" or response.status_code != 200 or "response" in body:
-        return None
-    reason = _auth_reason(str(error.get("error_msg", "")))
-    detail["vk_auth_reason"] = reason
-    return reason
 
 
 class VkApi(SDKVkApi):
@@ -160,13 +120,14 @@ class TimeoutSession(Session):
                     "http": managed_proxy if use_proxy else "",
                     "https": managed_proxy if use_proxy else "",
                 }
+            route = "ru_proxy" if use_proxy else ("external" if "proxies" in kwargs else "direct")
             try:
                 with span(
                     "network.vk",
                     kind="network",
                     target="vk",
                     operation="longpoll" if self.longpoll else api_method,
-                    route="ru_proxy" if use_proxy else ("external" if "proxies" in kwargs else "direct"),
+                    route=route,
                     route_reason=reason,
                     attempt=attempt + 1,
                     timeout_seconds=kwargs["timeout"],
@@ -175,25 +136,17 @@ class TimeoutSession(Session):
                         detail["vk_auth_retry"] = True
                     response = super().request(method, url, **routed)
                     detail["http_status"] = response.status_code
-                    auth_reason = None
-                    if endpoint.hostname == "api.vk.com" and (active() or auth_retryable):
-                        auth_reason = _record_vk_error(response, detail)
+                    retry = endpoint.hostname == "api.vk.com" and record_error(
+                        response,
+                        detail,
+                        api_method,
+                        route,
+                        allow_auth_retry=(
+                            auth_retryable and auth_route is None and attempt + 1 < network_settings.vk_retry_attempts
+                        ),
+                    )
                 if use_proxy:
                     proxy_health.succeeded("vk", managed_proxy)
-                if auth_reason is None:
-                    return response
-                retry = (
-                    auth_retryable
-                    and auth_route is None
-                    and attempt + 1 < network_settings.vk_retry_attempts
-                    and auth_reason in {"unspecified", "invalid_token"}
-                )
-                logger.warning(
-                    "VK authorization rejected code=5 method=%s reason=%s retry=%s",
-                    api_method if auth_retryable else "other",
-                    auth_reason,
-                    retry,
-                )
                 if not retry:
                     return response
                 auth_route = (use_proxy, reason)
